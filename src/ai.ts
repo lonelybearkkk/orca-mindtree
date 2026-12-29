@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
@@ -131,10 +131,14 @@ const UNSUPPORTED_FLAG_RE =
   /unknown option|unrecognized option|unexpected argument|unknown argument|invalid option|--effort is not supported|invalid model selection/i
 
 const AUTH_FAILURE_RE =
-  /not logged in|please run \/login|please set an auth method|authentication required|unauthorized|invalid api key|missing api key|no api key|login required/i
+  /not logged in|please run \/login|please set an auth method|authentication required|unauthenticated|http\s+401\b|\b401\s+unauthorized\b|\bunauthorized\b|invalid[_\s]+api[_\s]+key|incorrect\s+api\s+key|api[_\s]+key[_\s]+invalid|missing\s+api\s+key|no\s+api\s+key|login\s+required|token[\s\w-]{0,20}expired|run\s+[`'"]?(?:codex|claude|agy|gemini)\s+login[`'"]?/i
 
 const WINDOWS_MAX_ARGV_PROMPT_CHARS = 24_000
 const AUTH_COOLDOWN_MS = 5 * 60_000
+const MAX_STDERR_TAIL_CHARS = 32_768
+const MAX_SHORT_STDOUT_DIAGNOSTIC_CHARS = 512
+const PROCESS_TREE_KILL_WAIT_MS = 2_500
+const MAX_AUTO_TOTAL_TIMEOUT_MS = 120_000
 
 const fastFlagsSupported: Record<ConcreteAiAssistBackend, boolean> = {
   claude: true,
@@ -202,12 +206,15 @@ function parseJsTargetFromWrapper(
   home: string
 ): string | null {
   try {
-    const content = readFileSync(wrapperPath, 'utf8').slice(0, 8192)
-    const dir = path.win32.dirname(wrapperPath)
+    const absWrapperPath = path.win32.resolve(wrapperPath)
+    const content = readFileSync(absWrapperPath, 'utf8').slice(0, 8192)
+    const dir = path.win32.dirname(absWrapperPath)
     const expanded = content
       .replace(/%~dp0/gi, `${dir}\\`)
       .replace(/%dp0%/gi, `${dir}\\`)
       .replace(/\$basedir/gi, dir)
+      .replace(/\$\{PSScriptRoot\}/gi, dir)
+      .replace(/\$PSScriptRoot/gi, dir)
       .replace(/\$env:USERPROFILE/gi, home)
       .replace(/%USERPROFILE%/gi, home)
       .replace(/\$env:APPDATA/gi, env.APPDATA?.trim() || path.win32.join(home, 'AppData', 'Roaming'))
@@ -226,7 +233,9 @@ function parseJsTargetFromWrapper(
     for (const raw of tokenMatches) {
       const cleaned = raw.replace(/^['"]|['"]$/g, '').replace(/\//g, '\\')
       if (!expectedSuffixRe.test(cleaned)) continue
-      const candidate = path.win32.isAbsolute(cleaned) ? cleaned : path.win32.resolve(dir, cleaned)
+      const candidate = path.win32.normalize(
+        path.win32.isAbsolute(cleaned) ? cleaned : path.win32.resolve(dir, cleaned)
+      )
       if (isRegularFile(candidate)) return candidate
     }
   } catch {
@@ -305,11 +314,21 @@ export function resolveAiBackendCommand(
   const home = options?.homedir ?? os.homedir()
   const env = buildAugmentedEnv(options?.env ?? process.env, { platform, homedir: home })
 
-  const override = env[ENV_OVERRIDE_KEYS[backend]]?.trim()
+  const rawOverride = env[ENV_OVERRIDE_KEYS[backend]]?.trim()
+  const override = rawOverride?.replace(/^(['"])(.*)\1$/, '$2').trim()
   if (override) {
-    if (platform === 'win32' && /\.m?js$/i.test(override) && isRegularFile(override)) {
-      const nodeBin = resolveNodeBinaryForWindows(env, home)
-      if (nodeBin) return { command: nodeBin, prefixArgs: [override] }
+    if (platform === 'win32' && isRegularFile(override)) {
+      if (/\.m?js$/i.test(override)) {
+        const nodeBin = resolveNodeBinaryForWindows(env, home)
+        if (nodeBin) return { command: nodeBin, prefixArgs: [override] }
+      }
+      if (/\.(?:cmd|bat|ps1)$/i.test(override)) {
+        const jsTarget = parseJsTargetFromWrapper(override, /\.m?js$/i, env, home)
+        if (jsTarget) {
+          const nodeBin = resolveNodeBinaryForWindows(env, home)
+          if (nodeBin) return { command: nodeBin, prefixArgs: [jsTarget] }
+        }
+      }
     }
     return { command: override, prefixArgs: [] }
   }
@@ -476,10 +495,214 @@ export function resolveAiBackendCommand(
   return found ? { command: found, prefixArgs: [] } : null
 }
 
-function spawnCliOnce(params: {
+function stripEchoedPromptText(
+  text: string,
+  prompt?: string,
+  options?: { truncatedHead?: boolean }
+): string {
+  const normalizedText = text.replace(/\r\n/g, '\n')
+  const trimmedPrompt = prompt?.replace(/\r\n/g, '\n').trim() ?? ''
+  if (!trimmedPrompt) return normalizedText
+
+  const stripped =
+    trimmedPrompt.length >= 16 && normalizedText.includes(trimmedPrompt)
+      ? normalizedText.split(trimmedPrompt).join('\n')
+      : normalizedText
+
+  const promptLines = new Set(
+    trimmedPrompt
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length >= 8)
+  )
+  if (promptLines.size === 0 && trimmedPrompt.length < 20 && !options?.truncatedHead) {
+    return stripped
+  }
+
+  let sawFirstNonEmpty = false
+  const keptLines = stripped.split('\n').filter((line) => {
+    const trimmed = line.trim()
+    if (!trimmed) return false
+    const isFirstNonEmpty = !sawFirstNonEmpty
+    sawFirstNonEmpty = true
+    if (promptLines.has(trimmed)) return false
+    if (trimmed.length >= 20 && trimmedPrompt.includes(trimmed)) return false
+    if (options?.truncatedHead && isFirstNonEmpty && trimmed.length >= 8 && trimmedPrompt.includes(trimmed)) {
+      return false
+    }
+    return true
+  })
+  return keptLines.join('\n')
+}
+
+export function extractErrorDiagnosticText(
+  stderr: string,
+  stdout: string,
+  prompt?: string,
+  options?: { stderrTruncated?: boolean }
+): string {
+  const cleanStderr = stripEchoedPromptText(stderr, prompt, {
+    truncatedHead: options?.stderrTruncated
+  }).trim()
+  const cleanStdout = stripEchoedPromptText(stdout, prompt).trim()
+  if (cleanStderr) {
+    if (cleanStdout && cleanStdout.length <= MAX_SHORT_STDOUT_DIAGNOSTIC_CHARS) {
+      return `${cleanStderr}\n${cleanStdout}`
+    }
+    return cleanStderr
+  }
+  return cleanStdout.slice(-2048)
+}
+
+export function isAuthFailureDiagnostic(
+  stderr: string,
+  stdout: string,
+  prompt?: string,
+  options?: { stderrTruncated?: boolean }
+): boolean {
+  const diagnostic = extractErrorDiagnosticText(stderr, stdout, prompt, options)
+  return Boolean(diagnostic) && AUTH_FAILURE_RE.test(diagnostic)
+}
+
+function resolveWindowsTaskkill(): string {
+  const systemRoot = process.env.SystemRoot?.trim() || process.env.SYSTEMROOT?.trim() || 'C:\\Windows'
+  const candidate = path.win32.join(systemRoot, 'System32', 'taskkill.exe')
+  return isRegularFile(candidate) ? candidate : 'taskkill'
+}
+
+function terminateProcessTree(
+  child: ChildProcess,
+  isChildClosed: () => boolean,
+  onTreeKilled: () => void
+): () => void {
+  const pid = child.pid
+  if (!pid) {
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // ignore
+    }
+    onTreeKilled()
+    return () => {}
+  }
+
+  if (process.platform === 'win32') {
+    let done = false
+    const markDone = (): void => {
+      if (done) return
+      done = true
+      onTreeKilled()
+    }
+    try {
+      const killer = spawn(resolveWindowsTaskkill(), ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true
+      })
+      killer.on('error', () => {
+        if (!isChildClosed()) {
+          try {
+            child.kill('SIGKILL')
+          } catch {
+            // ignore
+          }
+        }
+        markDone()
+      })
+      killer.on('close', (code) => {
+        if (code !== 0 && !isChildClosed()) {
+          try {
+            child.kill('SIGKILL')
+          } catch {
+            // ignore
+          }
+        }
+        markDone()
+      })
+      return () => {}
+    } catch {
+      if (!isChildClosed()) {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          // ignore
+        }
+      }
+      markDone()
+      return () => {}
+    }
+  }
+
+  let done = false
+  let pollTimer: ReturnType<typeof setInterval> | undefined
+  let sigkillTimer: ReturnType<typeof setTimeout> | undefined
+  let postSigkillTimer: ReturnType<typeof setTimeout> | undefined
+  const clearTimers = (): void => {
+    if (pollTimer) clearInterval(pollTimer)
+    if (sigkillTimer) clearTimeout(sigkillTimer)
+    if (postSigkillTimer) clearTimeout(postSigkillTimer)
+  }
+  const markDone = (): void => {
+    if (done) return
+    done = true
+    clearTimers()
+    onTreeKilled()
+  }
+
+  const isGroupAlive = (): boolean => {
+    try {
+      process.kill(-pid, 0)
+      return true
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code === 'EPERM'
+    }
+  }
+
+  try {
+    process.kill(-pid, 'SIGTERM')
+  } catch {
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // ignore
+    }
+  }
+
+  pollTimer = setInterval(() => {
+    if (!isGroupAlive()) {
+      markDone()
+    }
+  }, 50)
+  pollTimer.unref?.()
+
+  sigkillTimer = setTimeout(() => {
+    if (!isGroupAlive()) {
+      markDone()
+      return
+    }
+    try {
+      process.kill(-pid, 'SIGKILL')
+    } catch {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // ignore
+      }
+    }
+    postSigkillTimer = setTimeout(() => {
+      markDone()
+    }, 100)
+    postSigkillTimer.unref?.()
+  }, 800)
+  sigkillTimer.unref?.()
+
+  return clearTimers
+}
+
+export function spawnCliOnce(params: {
   command: string
   args: readonly string[]
   stdinText?: string
+  promptText?: string
   timeoutMs: number
   cwd?: string
   cleanClaudeEnv?: boolean
@@ -497,26 +720,49 @@ function spawnCliOnce(params: {
       env,
       cwd: params.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true
+      windowsHide: true,
+      detached: process.platform !== 'win32'
     })
 
     let stdout = ''
     let stderr = ''
+    let stderrTruncated = false
     let settled = false
+    let timedOut = false
+    let childClosed = false
+    let treeKillDone = false
+    let killWaitTimer: ReturnType<typeof setTimeout> | undefined
+    let stopTreeKillTimers: (() => void) | undefined
+
     const finish = (value: BackendRunOutcome): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      if (killWaitTimer) clearTimeout(killWaitTimer)
+      if (stopTreeKillTimers && treeKillDone) stopTreeKillTimers()
       resolve(value)
     }
 
-    const timer = setTimeout(() => {
-      try {
-        child.kill('SIGTERM')
-      } catch {
-        // ignore
+    const maybeFinishTimeout = (): void => {
+      if (timedOut && childClosed && treeKillDone) {
+        finish({ text: null, unsupportedFlag: false, authFailed: false })
       }
-      finish({ text: null, unsupportedFlag: false, authFailed: false })
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true
+      stopTreeKillTimers = terminateProcessTree(
+        child,
+        () => childClosed,
+        () => {
+          treeKillDone = true
+          maybeFinishTimeout()
+        }
+      )
+      killWaitTimer = setTimeout(() => {
+        finish({ text: null, unsupportedFlag: false, authFailed: false })
+      }, PROCESS_TREE_KILL_WAIT_MS)
+      killWaitTimer.unref?.()
     }, params.timeoutMs)
 
     child.stdout.setEncoding('utf8')
@@ -525,13 +771,24 @@ function spawnCliOnce(params: {
     })
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk: string) => {
-      if (stderr.length < 8192) stderr += chunk
+      const next = stderr + chunk
+      if (next.length > MAX_STDERR_TAIL_CHARS) {
+        stderrTruncated = true
+        stderr = next.slice(-MAX_STDERR_TAIL_CHARS)
+      } else {
+        stderr = next
+      }
     })
     child.stdin.on('error', () => {
       // Ignore EPIPE when child exits before stdin finishes
     })
     child.on('error', () => finish({ text: null, unsupportedFlag: false, authFailed: false }))
     child.on('close', (code) => {
+      childClosed = true
+      if (timedOut) {
+        maybeFinishTimeout()
+        return
+      }
       void (async () => {
         if (code === 0) {
           if (params.outputFile && existsSync(params.outputFile)) {
@@ -550,14 +807,19 @@ function spawnCliOnce(params: {
             return
           }
         }
-        const combinedErr = `${stderr}\n${stdout}`
+        const diagnostic = extractErrorDiagnosticText(
+          stderr,
+          stdout,
+          params.promptText ?? params.stdinText,
+          { stderrTruncated }
+        )
         const authFailed =
           code !== 0 &&
-          (AUTH_FAILURE_RE.test(combinedErr) ||
+          (AUTH_FAILURE_RE.test(diagnostic) ||
             (typeof code === 'number' && Boolean(params.authExitCodes?.includes(code))))
         finish({
           text: null,
-          unsupportedFlag: code !== 0 && UNSUPPORTED_FLAG_RE.test(combinedErr),
+          unsupportedFlag: code !== 0 && UNSUPPORTED_FLAG_RE.test(diagnostic),
           authFailed
         })
       })()
@@ -579,10 +841,16 @@ async function withTempWorkdir<T>(prefix: string, run: (dir: string) => Promise<
   try {
     return await run(dir)
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {
       // ignore temp cleanup failure
     })
   }
+}
+
+function getRemainingRetryBudgetMs(startedAt: number, timeoutMs: number): number | null {
+  const minRetryMs = Math.min(1_000, Math.max(100, Math.floor(timeoutMs * 0.1)))
+  const remaining = timeoutMs - Math.max(0, Date.now() - startedAt)
+  return remaining >= minRetryMs ? remaining : null
 }
 
 async function runConcreteLocalBackend(
@@ -594,6 +862,7 @@ async function runConcreteLocalBackend(
   if (!resolved) {
     return { text: null, unsupportedFlag: false, authFailed: false }
   }
+  const startedAt = Date.now()
 
   if (backend === 'claude') {
     const primaryArgs = fastFlagsSupported.claude
@@ -603,6 +872,7 @@ async function runConcreteLocalBackend(
       command: resolved.command,
       args: primaryArgs,
       stdinText: prompt,
+      promptText: prompt,
       timeoutMs,
       cleanClaudeEnv: true
     })
@@ -610,11 +880,14 @@ async function runConcreteLocalBackend(
       return first
     }
     fastFlagsSupported.claude = false
+    const retryTimeoutMs = getRemainingRetryBudgetMs(startedAt, timeoutMs)
+    if (retryTimeoutMs === null) return first
     return spawnCliOnce({
       command: resolved.command,
       args: [...resolved.prefixArgs, ...BASE_CLAUDE_ARGS],
       stdinText: prompt,
-      timeoutMs,
+      promptText: prompt,
+      timeoutMs: retryTimeoutMs,
       cleanClaudeEnv: true
     })
   }
@@ -648,6 +921,7 @@ async function runConcreteLocalBackend(
       const first = await spawnCliOnce({
         command: resolved.command,
         args: fastFlagsSupported.agy ? fastArgs : baseArgs,
+        promptText: prompt,
         timeoutMs,
         cwd: tmpDir
       })
@@ -655,10 +929,13 @@ async function runConcreteLocalBackend(
         return first
       }
       fastFlagsSupported.agy = false
+      const retryTimeoutMs = getRemainingRetryBudgetMs(startedAt, timeoutMs)
+      if (retryTimeoutMs === null) return first
       return spawnCliOnce({
         command: resolved.command,
         args: baseArgs,
-        timeoutMs,
+        promptText: prompt,
+        timeoutMs: retryTimeoutMs,
         cwd: tmpDir
       })
     })
@@ -704,6 +981,7 @@ async function runConcreteLocalBackend(
         command: resolved.command,
         args: fastFlagsSupported.codex ? fastArgs : baseArgs,
         stdinText: prompt,
+        promptText: prompt,
         timeoutMs,
         cwd: tmpDir,
         outputFile: outFile
@@ -712,11 +990,14 @@ async function runConcreteLocalBackend(
         return first
       }
       fastFlagsSupported.codex = false
+      const retryTimeoutMs = getRemainingRetryBudgetMs(startedAt, timeoutMs)
+      if (retryTimeoutMs === null) return first
       return spawnCliOnce({
         command: resolved.command,
         args: baseArgs,
         stdinText: prompt,
-        timeoutMs,
+        promptText: prompt,
+        timeoutMs: retryTimeoutMs,
         cwd: tmpDir,
         outputFile: outFile
       })
@@ -748,6 +1029,7 @@ async function runConcreteLocalBackend(
       command: resolved.command,
       args: fastFlagsSupported.gemini ? fastArgs : baseArgs,
       stdinText,
+      promptText: prompt,
       timeoutMs,
       cwd: tmpDir,
       authExitCodes: [41]
@@ -756,11 +1038,14 @@ async function runConcreteLocalBackend(
       return first
     }
     fastFlagsSupported.gemini = false
+    const retryTimeoutMs = getRemainingRetryBudgetMs(startedAt, timeoutMs)
+    if (retryTimeoutMs === null) return first
     return spawnCliOnce({
       command: resolved.command,
       args: baseArgs,
       stdinText,
-      timeoutMs,
+      promptText: prompt,
+      timeoutMs: retryTimeoutMs,
       cwd: tmpDir,
       authExitCodes: [41]
     })
@@ -787,17 +1072,30 @@ export async function runSilentLocalAi(
     requested,
     requested === 'auto' ? lastSucceededBackend : null
   )
-  const now = nowFn()
+  const startedAt = nowFn()
+  const totalBudgetMs =
+    requested === 'auto'
+      ? Math.max(timeoutMs, Math.min(timeoutMs * 2, MAX_AUTO_TOTAL_TIMEOUT_MS))
+      : timeoutMs
+  const minCandidateBudgetMs = Math.min(5_000, Math.max(100, Math.floor(timeoutMs * 0.2)))
 
   for (const backend of candidates) {
+    const currentNow = nowFn()
     if (requested === 'auto') {
       const blockedUntil = backendCooldownUntil.get(backend)
-      if (blockedUntil !== undefined && blockedUntil > now) {
+      if (blockedUntil !== undefined && blockedUntil > currentNow) {
         continue
       }
     }
 
-    const outcome = await runner(backend, prompt, timeoutMs)
+    const remainingMs = totalBudgetMs - Math.max(0, currentNow - startedAt)
+    if (requested === 'auto' && remainingMs < minCandidateBudgetMs) {
+      break
+    }
+    const candidateTimeoutMs =
+      requested === 'auto' ? Math.min(timeoutMs, remainingMs) : timeoutMs
+
+    const outcome = await runner(backend, prompt, candidateTimeoutMs)
     if (outcome.text !== null) {
       backendCooldownUntil.delete(backend)
       if (requested === 'auto') {

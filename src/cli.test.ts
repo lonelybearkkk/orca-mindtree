@@ -1427,16 +1427,27 @@ describe('Orca CLI 安全封装层', () => {
         fakeOrcaExe
       )
 
-      // Windows 保留单一 Path 键（不产生 Path + PATH 双键）并用分号拼接
+      // Windows 保留单一 Path 键（不产生 Path + PATH 双键），同时合并并去重 Path 与 PATH 两个大小写键
       const winEnv = buildAugmentedEnv(
-        { Path: 'C:\\Windows\\System32', LOCALAPPDATA: localAppData },
+        {
+          Path: 'C:\\Windows\\System32;C:\\SharedTools',
+          PATH: 'C:\\SharedTools;C:\\CustomBin',
+          LOCALAPPDATA: localAppData
+        },
         { platform: 'win32', homedir: fakeHome }
       )
       const pathKeys = Object.keys(winEnv).filter((k) => k.toLowerCase() === 'path')
       assert.deepEqual(pathKeys, ['Path'])
       assert.equal(getEnvPathKey(winEnv, 'win32'), 'Path')
       const winPathVal = getEnvPathValue(winEnv, 'win32')
-      assert.ok(winPathVal.includes('C:\\Windows\\System32'))
+      const winParts = winPathVal.split(';')
+      assert.ok(winParts.includes('C:\\Windows\\System32'))
+      assert.ok(winParts.includes('C:\\CustomBin'), '合并双键时绝不能丢失次级 PATH 中的目录')
+      assert.equal(
+        winParts.filter((p) => p.toLowerCase() === 'c:\\sharedtools').length,
+        1,
+        '重复目录应大小写不敏感去重'
+      )
       assert.ok(winPathVal.includes(path.win32.join(localAppData, 'agy', 'bin')))
       assert.ok(winPathVal.includes(';'))
 

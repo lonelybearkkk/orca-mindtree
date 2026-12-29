@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "mindtree",
   "name": "脉络 · MindTree",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "把复杂方案拆成可视化决策树：按「问明白 / 定方案 / 改功能」派发独立 Bot 子聊窗深聊对比、自动提炼大白话结论、锁定定案后一键合回主线。",
   "icon": "assets/icon.png",
   "cover": {
