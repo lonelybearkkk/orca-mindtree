@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, describe, test } from 'orca/testing'
@@ -6,12 +6,15 @@ import {
   buildDistillPrompt,
   buildExtractParentOptionsPrompt,
   createAiAssist,
+  extractErrorDiagnosticText,
+  isAuthFailureDiagnostic,
   normalizeDistilledBullets,
   normalizeDistilledConclusion,
   resetAiBackendRuntimeCache,
   resolveAiBackendCommand,
   runSilentLocalAi,
-  selectBackendCandidateOrder
+  selectBackendCandidateOrder,
+  spawnCliOnce
 } from './ai.ts'
 import {
   buildDistillLineageContext,
@@ -1330,13 +1333,173 @@ describe('跨平台多引擎静默 AI 路由（agy / codex / claude / gemini）'
       assert.deepEqual(geminiCmd, { command: fakeNode, prefixArgs: [fakeGeminiJs] })
 
       const overrideCmd = resolveAiBackendCommand('agy', {
-        env: { ...winEnv, MINDTREE_AGY_BIN: 'C:\\custom\\agy.exe' },
+        env: { ...winEnv, MINDTREE_AGY_BIN: '"C:\\custom\\agy.exe"' },
         platform: 'win32',
         homedir: fakeHome
       })
       assert.deepEqual(overrideCmd, { command: 'C:\\custom\\agy.exe', prefixArgs: [] })
+
+      // .ps1 wrapper using $PSScriptRoot + quoted MINDTREE_CODEX_BIN override
+      const ps1Wrapper = path.join(codexBinDir, 'custom-codex.ps1')
+      const relToCodex = path.win32.relative(codexBinDir, fakeCodexJs)
+      await writeFile(
+        ps1Wrapper,
+        `& node "$PSScriptRoot\\${relToCodex}" @args\r\n`,
+        'utf8'
+      )
+      const ps1OverrideCmd = resolveAiBackendCommand('codex', {
+        env: { ...winEnv, MINDTREE_CODEX_BIN: `"${ps1Wrapper}"` },
+        platform: 'win32',
+        homedir: fakeHome
+      })
+      assert.deepEqual(ps1OverrideCmd, { command: fakeNode, prefixArgs: [fakeCodexJs] })
+
+      // .cmd wrapper via MINDTREE_GEMINI_BIN override
+      const cmdOverride = resolveAiBackendCommand('gemini', {
+        env: { ...winEnv, MINDTREE_GEMINI_BIN: fakeGeminiCmd },
+        platform: 'win32',
+        homedir: fakeHome
+      })
+      assert.deepEqual(cmdOverride, { command: fakeNode, prefixArgs: [fakeGeminiJs] })
     } finally {
       await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('extractErrorDiagnosticText 与 isAuthFailureDiagnostic 防止 Prompt 回显误判并覆盖常见鉴权错误', () => {
+    const prompt = [
+      '请分析系统中的 HTTP 401 Unauthorized 与 invalid api key 故障排查步骤。',
+      '特别说明当客户端提示 not logged in 时应该如何处理。'
+    ].join('\n')
+
+    // 1. Codex 风格：stderr 回显了整段 prompt，末尾才是真实网络错误 -> 绝不能误判为 authFailed
+    const echoedStderr = [
+      'OpenAI Codex v0.100.0',
+      'user',
+      prompt,
+      'ERROR: upstream connection reset by peer'
+    ].join('\n')
+    assert.equal(isAuthFailureDiagnostic(echoedStderr, '', prompt), false)
+    assert.match(extractErrorDiagnosticText(echoedStderr, '', prompt), /connection reset/)
+
+    // 2. 长 stdout 讨论了 unauthorized，而 stderr 是网络超时 -> 绝不能误判为 authFailed
+    const longStdout = `${'讨论鉴权设计：出现 unauthorized 时的重试策略。'.repeat(25)}`
+    assert.equal(isAuthFailureDiagnostic('Error: request timed out', longStdout, prompt), false)
+
+    // 3. Claude 风格：stderr 为空，真实鉴权错误在短 stdout -> 必须准确命中
+    assert.equal(
+      isAuthFailureDiagnostic('', 'Invalid API key · Please run /login', prompt),
+      true
+    )
+
+    // 4. 常见真实 CLI 鉴权报错覆盖（invalid_api_key / 401 / token expired / unauthenticated / codex login）
+    for (const sample of [
+      'Error: invalid_api_key',
+      'API error: Incorrect API key provided',
+      'HTTP 401 from gateway',
+      'Request failed: 401 Unauthorized',
+      'rpc error: code = Unauthenticated',
+      'Token has expired, please run `codex login`',
+      'api_key_invalid: check credentials'
+    ]) {
+      assert.equal(isAuthFailureDiagnostic(sample, '', prompt), true, `应识别鉴权失败：${sample}`)
+    }
+  })
+
+  test('runSilentLocalAi 在 auto 模式下执行总预算上限，避免多引擎串行超时翻倍', async () => {
+    resetAiBackendRuntimeCache()
+    try {
+      let fakeNow = 10_000
+      const calls: Array<{ backend: ConcreteAiAssistBackend; timeoutMs: number }> = []
+
+      // timeoutMs = 75_000 -> totalBudgetMs = 120_000
+      // claude 耗尽 75s，agy 仅分配剩余 45s；agy 再次超时后剩余 0ms，不再启动 codex/gemini
+      const timedOut = await runSilentLocalAi('budget-test', 75_000, {
+        backend: 'auto',
+        now: () => fakeNow,
+        runBackend: async (backend, _prompt, budget) => {
+          calls.push({ backend, timeoutMs: budget })
+          fakeNow += budget
+          return { text: null, unsupportedFlag: false, authFailed: false }
+        }
+      })
+      assert.equal(timedOut.text, null)
+      assert.deepEqual(calls, [
+        { backend: 'claude', timeoutMs: 75_000 },
+        { backend: 'agy', timeoutMs: 45_000 }
+      ])
+
+      // 快速鉴权失败（1.5s）后，下一个健康引擎仍拿到完整 75_000ms 预算
+      calls.length = 0
+      resetAiBackendRuntimeCache()
+      fakeNow = 50_000
+      const fastFallback = await runSilentLocalAi('fast-fallback', 75_000, {
+        backend: 'auto',
+        now: () => fakeNow,
+        runBackend: async (backend, _prompt, budget) => {
+          calls.push({ backend, timeoutMs: budget })
+          if (backend === 'claude') {
+            fakeNow += 1_500
+            return { text: null, unsupportedFlag: false, authFailed: true }
+          }
+          return { text: 'ok', unsupportedFlag: false, authFailed: false }
+        }
+      })
+      assert.equal(fastFallback.text, 'ok')
+      assert.deepEqual(calls, [
+        { backend: 'claude', timeoutMs: 75_000 },
+        { backend: 'agy', timeoutMs: 75_000 }
+      ])
+    } finally {
+      resetAiBackendRuntimeCache()
+    }
+  })
+
+  test('spawnCliOnce 超时时清理整个子进程树并等待进程退出，不泄漏孙进程或阻塞临时目录删除', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'orca-mindtree-killtree-'))
+    const markerDir = await mkdtemp(path.join(os.tmpdir(), 'orca-mindtree-killmarker-'))
+    const readyMarker = path.join(markerDir, 'grandchild-pid.txt')
+    const grandchildCode = [
+      'const fs = require("node:fs");',
+      `fs.writeFileSync(${JSON.stringify(readyMarker)}, String(process.pid));`,
+      'setTimeout(() => {}, 15000);'
+    ].join(' ')
+    const parentCode = [
+      'const { spawn } = require("node:child_process");',
+      `spawn(process.execPath, ["-e", ${JSON.stringify(grandchildCode)}], { cwd: process.cwd(), stdio: "ignore", windowsHide: true });`,
+      'setTimeout(() => {}, 15000);'
+    ].join(' ')
+
+    try {
+      const outcome = await spawnCliOnce({
+        command: process.execPath,
+        args: ['-e', parentCode],
+        cwd: tmpDir,
+        timeoutMs: 600
+      })
+      assert.deepEqual(outcome, {
+        text: null,
+        unsupportedFlag: false,
+        authFailed: false
+      })
+      // 进程树已退出，应可立刻无 EBUSY 删除临时工作目录
+      await rm(tmpDir, { recursive: true, force: true })
+
+      // 验证孙进程确实已启动，且在 spawnCliOnce 返回时已被彻底终止
+      const raw = (await readFile(readyMarker, 'utf8')).trim()
+      const grandchildPid = Number.parseInt(raw, 10)
+      assert.ok(grandchildPid > 0, '孙进程应已启动并写入 PID')
+      let stillAlive = false
+      try {
+        process.kill(grandchildPid, 0)
+        stillAlive = true
+      } catch {
+        stillAlive = false
+      }
+      assert.equal(stillAlive, false, `超时返回后孙进程 PID=${grandchildPid} 必须已终止`)
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+      await rm(markerDir, { recursive: true, force: true }).catch(() => {})
     }
   })
 

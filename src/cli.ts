@@ -216,6 +216,23 @@ export function getEnvPathValue(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform
 ): string {
+  if (platform === 'win32') {
+    const merged: string[] = []
+    const seen = new Set<string>()
+    for (const [key, value] of Object.entries(env)) {
+      if (key.toLowerCase() !== 'path' || !value) continue
+      for (const part of value.split(';')) {
+        const trimmed = part.trim()
+        if (!trimmed) continue
+        const norm = trimmed.toLowerCase()
+        if (!seen.has(norm)) {
+          seen.add(norm)
+          merged.push(trimmed)
+        }
+      }
+    }
+    return merged.join(';')
+  }
   const key = getEnvPathKey(env, platform)
   return env[key] ?? env.PATH ?? env.Path ?? ''
 }
