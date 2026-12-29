@@ -1361,6 +1361,17 @@ describe('跨平台多引擎静默 AI 路由（agy / codex / claude / gemini）'
         homedir: fakeHome
       })
       assert.deepEqual(cmdOverride, { command: fakeNode, prefixArgs: [fakeGeminiJs] })
+
+      // 相对路径 .ps1 override（含 $PSScriptRoot）不能拼出重复目录
+      const relPs1 = path.relative(process.cwd(), ps1Wrapper)
+      if (!path.isAbsolute(relPs1)) {
+        const relOverrideCmd = resolveAiBackendCommand('codex', {
+          env: { ...winEnv, MINDTREE_CODEX_BIN: relPs1 },
+          platform: 'win32',
+          homedir: fakeHome
+        })
+        assert.deepEqual(relOverrideCmd, { command: fakeNode, prefixArgs: [fakeCodexJs] })
+      }
     } finally {
       await rm(tmp, { recursive: true, force: true })
     }
@@ -1381,6 +1392,17 @@ describe('跨平台多引擎静默 AI 路由（agy / codex / claude / gemini）'
     ].join('\n')
     assert.equal(isAuthFailureDiagnostic(echoedStderr, '', prompt), false)
     assert.match(extractErrorDiagnosticText(echoedStderr, '', prompt), /connection reset/)
+
+    // 1b. stderr 头部被截断时（仅保留被腰斩的 prompt 尾巴片段含 401 Unauthorized）-> 绝不能误判为 authFailed
+    const truncatedTail = '401 Unauthorized 与 invalid api key 故障排查步骤。\nERROR: socket hang up'
+    assert.equal(
+      isAuthFailureDiagnostic(truncatedTail, '', prompt, { stderrTruncated: true }),
+      false
+    )
+    assert.match(
+      extractErrorDiagnosticText(truncatedTail, '', prompt, { stderrTruncated: true }),
+      /socket hang up/
+    )
 
     // 2. 长 stdout 讨论了 unauthorized，而 stderr 是网络超时 -> 绝不能误判为 authFailed
     const longStdout = `${'讨论鉴权设计：出现 unauthorized 时的重试策略。'.repeat(25)}`
