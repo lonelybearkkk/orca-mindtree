@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process'
-import { accessSync, constants as fsConstants } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { buildAugmentedEnv } from './cli.ts'
+import { buildAugmentedEnv, findExecutableInEnv, getEnvPathValue } from './cli.ts'
 import {
   cleanAssistantMessageForDistill,
   consolidateSingleNodeEntries,
@@ -35,8 +36,12 @@ import {
   extractSubtreeHeuristicEntryMap
 } from './core/heuristics.ts'
 import {
+  AI_ASSIST_BACKEND_ORDER,
+  normalizeAiAssistBackend,
   normalizeBranchRole,
+  type AiAssistBackend,
   type ChatHistoryMessage,
+  type ConcreteAiAssistBackend,
   type ParentOptionCandidate,
   type SplitCandidate
 } from './core/types.ts'
@@ -44,16 +49,19 @@ import {
 export interface AiSplitResult {
   candidates: SplitCandidate[]
   source: 'ai' | 'heuristic'
+  backendUsed?: ConcreteAiAssistBackend
 }
 
 export interface AiExtractOptionsResult {
   options: ParentOptionCandidate[]
   usedEngine: 'ai' | 'heuristic'
+  backendUsed?: ConcreteAiAssistBackend
 }
 
 export interface AiDistillResult {
   conclusion: string
   source: 'ai' | 'heuristic'
+  backendUsed?: ConcreteAiAssistBackend
   aiFailed?: boolean
   error?: string
 }
@@ -67,6 +75,7 @@ export interface DistillConclusionInput {
   previousConclusion?: string
   lineage?: DistillLineageContext
   enableAi: boolean
+  backend?: AiAssistBackend
   /** Defaults to true; callers may disable fallback to protect existing hand-edited or chat-only conclusions. */
   allowHeuristicFallback?: boolean
 }
@@ -76,17 +85,35 @@ export interface AiAssist {
     rootTitle: string
     sourceText: string
     enableAi: boolean
+    backend?: AiAssistBackend
   }): Promise<AiSplitResult>
   extractParentOptions?(params: {
     parentTitle: string
     sourceText: string
     enableAi: boolean
     mode?: 'auto' | 'heuristic'
+    backend?: AiAssistBackend
   }): Promise<AiExtractOptionsResult>
   distillConclusion(params: DistillConclusionInput): Promise<AiDistillResult>
 }
 
-export type StatelessTextModelFn = (prompt: string, timeoutMs: number) => Promise<string | null>
+export type StatelessTextModelFn = (
+  prompt: string,
+  timeoutMs: number,
+  backend?: AiAssistBackend
+) => Promise<string | null>
+
+export interface ResolvedCliCommand {
+  command: string
+  prefixArgs: string[]
+}
+
+export interface BackendRunOutcome {
+  text: string | null
+  unsupportedFlag: boolean
+  authFailed: boolean
+  skippedTooLong?: boolean
+}
 
 const BASE_CLAUDE_ARGS = [
   '--print',
@@ -101,47 +128,382 @@ const BASE_CLAUDE_ARGS = [
 const FAST_CLAUDE_EXTRA_ARGS = ['--strict-mcp-config', '--effort', 'low'] as const
 
 const UNSUPPORTED_FLAG_RE =
-  /unknown option|unrecognized option|unexpected argument|unknown argument|invalid option/i
+  /unknown option|unrecognized option|unexpected argument|unknown argument|invalid option|--effort is not supported|invalid model selection/i
 
-let supportsFastClaudeFlags = true
+const AUTH_FAILURE_RE =
+  /not logged in|please run \/login|please set an auth method|authentication required|unauthorized|invalid api key|missing api key|no api key|login required/i
 
-function resolveClaudeBinary(): string | null {
-  const candidates = [
-    path.join(os.homedir(), '.local/bin/claude'),
-    '/opt/homebrew/bin/claude',
-    '/usr/local/bin/claude'
+const WINDOWS_MAX_ARGV_PROMPT_CHARS = 24_000
+const AUTH_COOLDOWN_MS = 5 * 60_000
+
+const fastFlagsSupported: Record<ConcreteAiAssistBackend, boolean> = {
+  claude: true,
+  agy: true,
+  codex: true,
+  gemini: true
+}
+
+const backendCooldownUntil = new Map<ConcreteAiAssistBackend, number>()
+let lastSucceededBackend: ConcreteAiAssistBackend | null = null
+
+export function resetAiBackendRuntimeCache(): void {
+  fastFlagsSupported.claude = true
+  fastFlagsSupported.agy = true
+  fastFlagsSupported.codex = true
+  fastFlagsSupported.gemini = true
+  backendCooldownUntil.clear()
+  lastSucceededBackend = null
+}
+
+export function selectBackendCandidateOrder(
+  requested: AiAssistBackend,
+  preferredLast?: ConcreteAiAssistBackend | null
+): ConcreteAiAssistBackend[] {
+  const normalized = normalizeAiAssistBackend(requested)
+  if (normalized !== 'auto') {
+    return [normalized]
+  }
+  const ordered = [...AI_ASSIST_BACKEND_ORDER]
+  if (preferredLast && ordered.includes(preferredLast)) {
+    return [preferredLast, ...ordered.filter((item) => item !== preferredLast)]
+  }
+  return ordered
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+function resolveNodeBinaryForWindows(env: NodeJS.ProcessEnv, home: string): string | null {
+  const programFiles = env.ProgramFiles?.trim() || env.PROGRAMFILES?.trim() || 'C:\\Program Files'
+  const localAppData = env.LOCALAPPDATA?.trim() || path.win32.join(home, 'AppData', 'Local')
+  const extra: string[] = [
+    path.win32.join(programFiles, 'nodejs', 'node.exe'),
+    path.win32.join(localAppData, 'Programs', 'nodejs', 'node.exe')
   ]
-  for (const candidate of candidates) {
-    try {
-      accessSync(candidate, fsConstants.X_OK)
-      return candidate
-    } catch {
-      // try next
+  if (path.win32.basename(process.execPath).toLowerCase() === 'node.exe') {
+    extra.push(process.execPath)
+  }
+  return findExecutableInEnv(['node.exe'], {
+    env,
+    platform: 'win32',
+    extraCandidates: extra
+  })
+}
+
+function parseJsTargetFromWrapper(
+  wrapperPath: string,
+  expectedSuffixRe: RegExp,
+  env: NodeJS.ProcessEnv,
+  home: string
+): string | null {
+  try {
+    const content = readFileSync(wrapperPath, 'utf8').slice(0, 8192)
+    const dir = path.win32.dirname(wrapperPath)
+    const expanded = content
+      .replace(/%~dp0/gi, `${dir}\\`)
+      .replace(/%dp0%/gi, `${dir}\\`)
+      .replace(/\$basedir/gi, dir)
+      .replace(/\$env:USERPROFILE/gi, home)
+      .replace(/%USERPROFILE%/gi, home)
+      .replace(/\$env:APPDATA/gi, env.APPDATA?.trim() || path.win32.join(home, 'AppData', 'Roaming'))
+      .replace(/%APPDATA%/gi, env.APPDATA?.trim() || path.win32.join(home, 'AppData', 'Roaming'))
+      .replace(
+        /\$env:LOCALAPPDATA/gi,
+        env.LOCALAPPDATA?.trim() || path.win32.join(home, 'AppData', 'Local')
+      )
+      .replace(
+        /%LOCALAPPDATA%/gi,
+        env.LOCALAPPDATA?.trim() || path.win32.join(home, 'AppData', 'Local')
+      )
+
+    const tokenMatches = expanded.match(/(?:"([^"\r\n]+\.m?js)"|'([^'\r\n]+\.m?js)'|([^\s"']+\.m?js))/gi)
+    if (!tokenMatches) return null
+    for (const raw of tokenMatches) {
+      const cleaned = raw.replace(/^['"]|['"]$/g, '').replace(/\//g, '\\')
+      if (!expectedSuffixRe.test(cleaned)) continue
+      const candidate = path.win32.isAbsolute(cleaned) ? cleaned : path.win32.resolve(dir, cleaned)
+      if (isRegularFile(candidate)) return candidate
     }
+  } catch {
+    // ignore unreadable wrapper
   }
   return null
 }
 
-function spawnClaudeOnce(
-  binary: string,
-  args: readonly string[],
-  prompt: string,
+function findNodeJsEntrypointOnWindows(params: {
+  relativeSubpaths: readonly string[]
+  extraJsPaths: readonly string[]
+  wrapperNames: readonly string[]
+  wrapperExtraDirs?: readonly string[]
+  expectedSuffixRe: RegExp
+  env: NodeJS.ProcessEnv
+  home: string
+}): ResolvedCliCommand | null {
+  const nodeBin = resolveNodeBinaryForWindows(params.env, params.home)
+  if (!nodeBin) return null
+
+  for (const candidate of params.extraJsPaths) {
+    if (candidate && isRegularFile(candidate)) {
+      return { command: nodeBin, prefixArgs: [candidate] }
+    }
+  }
+
+  const pathDirs = getEnvPathValue(params.env, 'win32')
+    .split(';')
+    .map((dir) => dir.trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean)
+
+  for (const dir of [...(params.wrapperExtraDirs ?? []), ...pathDirs]) {
+    for (const rel of params.relativeSubpaths) {
+      const candidate = path.win32.join(dir, rel)
+      if (isRegularFile(candidate)) {
+        return { command: nodeBin, prefixArgs: [candidate] }
+      }
+    }
+  }
+
+  for (const dir of [...(params.wrapperExtraDirs ?? []), ...pathDirs]) {
+    for (const wrapper of params.wrapperNames) {
+      const wrapperPath = path.win32.join(dir, wrapper)
+      if (!isRegularFile(wrapperPath)) continue
+      const jsTarget = parseJsTargetFromWrapper(
+        wrapperPath,
+        params.expectedSuffixRe,
+        params.env,
+        params.home
+      )
+      if (jsTarget) {
+        return { command: nodeBin, prefixArgs: [jsTarget] }
+      }
+    }
+  }
+
+  return null
+}
+
+const ENV_OVERRIDE_KEYS: Record<ConcreteAiAssistBackend, string> = {
+  claude: 'MINDTREE_CLAUDE_BIN',
+  agy: 'MINDTREE_AGY_BIN',
+  codex: 'MINDTREE_CODEX_BIN',
+  gemini: 'MINDTREE_GEMINI_BIN'
+}
+
+export function resolveAiBackendCommand(
+  backend: ConcreteAiAssistBackend,
+  options?: {
+    env?: NodeJS.ProcessEnv
+    platform?: NodeJS.Platform
+    homedir?: string
+  }
+): ResolvedCliCommand | null {
+  const platform = options?.platform ?? process.platform
+  const home = options?.homedir ?? os.homedir()
+  const env = buildAugmentedEnv(options?.env ?? process.env, { platform, homedir: home })
+
+  const override = env[ENV_OVERRIDE_KEYS[backend]]?.trim()
+  if (override) {
+    if (platform === 'win32' && /\.m?js$/i.test(override) && isRegularFile(override)) {
+      const nodeBin = resolveNodeBinaryForWindows(env, home)
+      if (nodeBin) return { command: nodeBin, prefixArgs: [override] }
+    }
+    return { command: override, prefixArgs: [] }
+  }
+
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim() || path.win32.join(home, 'AppData', 'Local')
+    const appData = env.APPDATA?.trim() || path.win32.join(home, 'AppData', 'Roaming')
+
+    if (backend === 'agy') {
+      const found = findExecutableInEnv(['agy.exe'], {
+        env,
+        platform,
+        extraCandidates: [
+          path.win32.join(localAppData, 'agy', 'bin', 'agy.exe'),
+          path.win32.join(home, '.local', 'bin', 'agy.exe'),
+          path.win32.join(home, '.antigravity', 'bin', 'agy.exe')
+        ]
+      })
+      return found ? { command: found, prefixArgs: [] } : null
+    }
+
+    if (backend === 'claude') {
+      const foundExe = findExecutableInEnv(['claude.exe'], {
+        env,
+        platform,
+        extraCandidates: [
+          path.win32.join(home, '.local', 'bin', 'claude.exe'),
+          path.win32.join(localAppData, 'Programs', 'claude', 'claude.exe')
+        ]
+      })
+      if (foundExe) return { command: foundExe, prefixArgs: [] }
+
+      return findNodeJsEntrypointOnWindows({
+        relativeSubpaths: [
+          path.win32.join('node_modules', '@anthropic-ai', 'claude-code', 'cli.js')
+        ],
+        extraJsPaths: [
+          path.win32.join(
+            appData,
+            'npm',
+            'node_modules',
+            '@anthropic-ai',
+            'claude-code',
+            'cli.js'
+          )
+        ],
+        wrapperNames: ['claude.cmd', 'claude.ps1'],
+        expectedSuffixRe: /claude-code[\\/]cli\.m?js$/i,
+        env,
+        home
+      })
+    }
+
+    if (backend === 'codex') {
+      const nodeCmd = findNodeJsEntrypointOnWindows({
+        relativeSubpaths: [path.win32.join('node_modules', '@openai', 'codex', 'bin', 'codex.js')],
+        extraJsPaths: [
+          path.win32.join(
+            home,
+            '.local',
+            'codex-cli',
+            'node_modules',
+            '@openai',
+            'codex',
+            'bin',
+            'codex.js'
+          ),
+          path.win32.join(
+            appData,
+            'npm',
+            'node_modules',
+            '@openai',
+            'codex',
+            'bin',
+            'codex.js'
+          )
+        ],
+        wrapperNames: ['codex.ps1', 'codex.cmd'],
+        wrapperExtraDirs: [path.win32.join(home, '.codex', 'bin')],
+        expectedSuffixRe: /codex\.m?js$/i,
+        env,
+        home
+      })
+      if (nodeCmd) return nodeCmd
+
+      const foundExe = findExecutableInEnv(['codex.exe'], {
+        env,
+        platform,
+        extraCandidates: [
+          path.win32.join(home, '.codex', 'bin', 'codex.exe'),
+          path.win32.join(home, '.local', 'bin', 'codex.exe')
+        ]
+      })
+      return foundExe ? { command: foundExe, prefixArgs: [] } : null
+    }
+
+    // gemini on Windows
+    const geminiNodeCmd = findNodeJsEntrypointOnWindows({
+      relativeSubpaths: [
+        path.win32.join('node_modules', '@google', 'gemini-cli', 'dist', 'index.js')
+      ],
+      extraJsPaths: [
+        path.win32.join(
+          appData,
+          'npm',
+          'node_modules',
+          '@google',
+          'gemini-cli',
+          'dist',
+          'index.js'
+        )
+      ],
+      wrapperNames: ['gemini.cmd', 'gemini.ps1'],
+      expectedSuffixRe: /gemini-cli[\\/]dist[\\/]index\.m?js$/i,
+      env,
+      home
+    })
+    if (geminiNodeCmd) return geminiNodeCmd
+
+    const foundGeminiExe = findExecutableInEnv(['gemini.exe'], {
+      env,
+      platform,
+      extraCandidates: [path.win32.join(home, '.local', 'bin', 'gemini.exe')]
+    })
+    return foundGeminiExe ? { command: foundGeminiExe, prefixArgs: [] } : null
+  }
+
+  // macOS & Linux
+  const extraByBackend: Record<ConcreteAiAssistBackend, string[]> = {
+    claude: [
+      path.posix.join(home, '.local/bin/claude'),
+      '/opt/homebrew/bin/claude',
+      '/usr/local/bin/claude',
+      path.posix.join(home, '.npm-global/bin/claude')
+    ],
+    agy: [
+      path.posix.join(home, '.local/bin/agy'),
+      '/opt/homebrew/bin/agy',
+      '/usr/local/bin/agy',
+      '/Applications/Antigravity.app/Contents/Resources/app/bin/agy',
+      path.posix.join(home, 'Applications/Antigravity.app/Contents/Resources/app/bin/agy'),
+      path.posix.join(home, '.antigravity/bin/agy')
+    ],
+    codex: [
+      path.posix.join(home, '.codex/bin/codex'),
+      path.posix.join(home, '.local/bin/codex'),
+      '/opt/homebrew/bin/codex',
+      '/usr/local/bin/codex',
+      path.posix.join(home, '.npm-global/bin/codex')
+    ],
+    gemini: [
+      path.posix.join(home, '.local/bin/gemini'),
+      '/opt/homebrew/bin/gemini',
+      '/usr/local/bin/gemini',
+      path.posix.join(home, '.npm-global/bin/gemini')
+    ]
+  }
+
+  const found = findExecutableInEnv([backend], {
+    env,
+    platform,
+    extraCandidates: extraByBackend[backend]
+  })
+  return found ? { command: found, prefixArgs: [] } : null
+}
+
+function spawnCliOnce(params: {
+  command: string
+  args: readonly string[]
+  stdinText?: string
   timeoutMs: number
-): Promise<{ text: string | null; unsupportedFlag: boolean }> {
+  cwd?: string
+  cleanClaudeEnv?: boolean
+  outputFile?: string
+  authExitCodes?: readonly number[]
+}): Promise<BackendRunOutcome> {
   return new Promise((resolve) => {
     const env = buildAugmentedEnv()
-    delete env.CLAUDECODE
-    delete env.CLAUDE_CODE_ENTRYPOINT
+    if (params.cleanClaudeEnv) {
+      delete env.CLAUDECODE
+      delete env.CLAUDE_CODE_ENTRYPOINT
+    }
 
-    const child = spawn(binary, [...args], {
+    const child = spawn(params.command, [...params.args], {
       env,
-      stdio: ['pipe', 'pipe', 'pipe']
+      cwd: params.cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true
     })
 
     let stdout = ''
     let stderr = ''
     let settled = false
-    const finish = (value: { text: string | null; unsupportedFlag: boolean }): void => {
+    const finish = (value: BackendRunOutcome): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
@@ -154,8 +516,8 @@ function spawnClaudeOnce(
       } catch {
         // ignore
       }
-      finish({ text: null, unsupportedFlag: false })
-    }, timeoutMs)
+      finish({ text: null, unsupportedFlag: false, authFailed: false })
+    }, params.timeoutMs)
 
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
@@ -163,53 +525,296 @@ function spawnClaudeOnce(
     })
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk: string) => {
-      if (stderr.length < 4096) stderr += chunk
+      if (stderr.length < 8192) stderr += chunk
     })
-    child.on('error', () => finish({ text: null, unsupportedFlag: false }))
+    child.stdin.on('error', () => {
+      // Ignore EPIPE when child exits before stdin finishes
+    })
+    child.on('error', () => finish({ text: null, unsupportedFlag: false, authFailed: false }))
     child.on('close', (code) => {
-      if (code === 0 && stdout.trim()) {
-        finish({ text: stdout.trim(), unsupportedFlag: false })
-      } else {
+      void (async () => {
+        if (code === 0) {
+          if (params.outputFile && existsSync(params.outputFile)) {
+            try {
+              const fromFile = (await readFile(params.outputFile, 'utf8')).trim()
+              if (fromFile) {
+                finish({ text: fromFile, unsupportedFlag: false, authFailed: false })
+                return
+              }
+            } catch {
+              // fall back to stdout
+            }
+          }
+          if (stdout.trim()) {
+            finish({ text: stdout.trim(), unsupportedFlag: false, authFailed: false })
+            return
+          }
+        }
+        const combinedErr = `${stderr}\n${stdout}`
+        const authFailed =
+          code !== 0 &&
+          (AUTH_FAILURE_RE.test(combinedErr) ||
+            (typeof code === 'number' && Boolean(params.authExitCodes?.includes(code))))
         finish({
           text: null,
-          unsupportedFlag: code !== 0 && UNSUPPORTED_FLAG_RE.test(stderr)
+          unsupportedFlag: code !== 0 && UNSUPPORTED_FLAG_RE.test(combinedErr),
+          authFailed
         })
-      }
+      })()
     })
 
     try {
-      child.stdin.write(prompt)
+      if (params.stdinText !== undefined) {
+        child.stdin.write(params.stdinText)
+      }
       child.stdin.end()
     } catch {
-      finish({ text: null, unsupportedFlag: false })
+      finish({ text: null, unsupportedFlag: false, authFailed: false })
     }
   })
 }
 
-/**
- * Runs a completely stateless, single-shot, zero-tool local CLI inference with a strict timeout.
- * Uses `--strict-mcp-config --effort low` when supported for lower latency, and gracefully
- * degrades to base flags if an older local CLI rejects those flags.
- * Never persists a session and never touches any Orca Bot chat.
- */
-async function runSilentLocalClaude(prompt: string, timeoutMs: number): Promise<string | null> {
-  const binary = resolveClaudeBinary()
-  if (!binary) return null
+async function withTempWorkdir<T>(prefix: string, run: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix))
+  try {
+    return await run(dir)
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {
+      // ignore temp cleanup failure
+    })
+  }
+}
 
-  const primaryArgs = supportsFastClaudeFlags
-    ? [...BASE_CLAUDE_ARGS, ...FAST_CLAUDE_EXTRA_ARGS]
-    : [...BASE_CLAUDE_ARGS]
-
-  const first = await spawnClaudeOnce(binary, primaryArgs, prompt, timeoutMs)
-  if (first.text !== null) return first.text
-
-  if (supportsFastClaudeFlags && first.unsupportedFlag) {
-    supportsFastClaudeFlags = false
-    const fallback = await spawnClaudeOnce(binary, BASE_CLAUDE_ARGS, prompt, timeoutMs)
-    return fallback.text
+async function runConcreteLocalBackend(
+  backend: ConcreteAiAssistBackend,
+  prompt: string,
+  timeoutMs: number
+): Promise<BackendRunOutcome> {
+  const resolved = resolveAiBackendCommand(backend)
+  if (!resolved) {
+    return { text: null, unsupportedFlag: false, authFailed: false }
   }
 
-  return null
+  if (backend === 'claude') {
+    const primaryArgs = fastFlagsSupported.claude
+      ? [...resolved.prefixArgs, ...BASE_CLAUDE_ARGS, ...FAST_CLAUDE_EXTRA_ARGS]
+      : [...resolved.prefixArgs, ...BASE_CLAUDE_ARGS]
+    const first = await spawnCliOnce({
+      command: resolved.command,
+      args: primaryArgs,
+      stdinText: prompt,
+      timeoutMs,
+      cleanClaudeEnv: true
+    })
+    if (first.text !== null || !fastFlagsSupported.claude || !first.unsupportedFlag) {
+      return first
+    }
+    fastFlagsSupported.claude = false
+    return spawnCliOnce({
+      command: resolved.command,
+      args: [...resolved.prefixArgs, ...BASE_CLAUDE_ARGS],
+      stdinText: prompt,
+      timeoutMs,
+      cleanClaudeEnv: true
+    })
+  }
+
+  if (backend === 'agy') {
+    if (process.platform === 'win32' && prompt.length > WINDOWS_MAX_ARGV_PROMPT_CHARS) {
+      return { text: null, unsupportedFlag: false, authFailed: false, skippedTooLong: true }
+    }
+    const timeoutSec = Math.max(10, Math.ceil(timeoutMs / 1000))
+    const fastArgs = [
+      ...resolved.prefixArgs,
+      '--output-format',
+      'text',
+      '--disable-slash-commands',
+      '--effort',
+      'low',
+      '--sandbox',
+      '--print-timeout',
+      `${timeoutSec}s`,
+      `--print=${prompt}`
+    ]
+    const baseArgs = [
+      ...resolved.prefixArgs,
+      '--output-format',
+      'text',
+      '--disable-slash-commands',
+      '--sandbox',
+      `--print=${prompt}`
+    ]
+    return withTempWorkdir('orca-mindtree-agy-', async (tmpDir) => {
+      const first = await spawnCliOnce({
+        command: resolved.command,
+        args: fastFlagsSupported.agy ? fastArgs : baseArgs,
+        timeoutMs,
+        cwd: tmpDir
+      })
+      if (first.text !== null || !fastFlagsSupported.agy || !first.unsupportedFlag) {
+        return first
+      }
+      fastFlagsSupported.agy = false
+      return spawnCliOnce({
+        command: resolved.command,
+        args: baseArgs,
+        timeoutMs,
+        cwd: tmpDir
+      })
+    })
+  }
+
+  if (backend === 'codex') {
+    return withTempWorkdir('orca-mindtree-codex-', async (tmpDir) => {
+      const outFile = path.join(tmpDir, 'last-message.txt')
+      const fastArgs = [
+        ...resolved.prefixArgs,
+        'exec',
+        '--ephemeral',
+        '--ignore-user-config',
+        '--ignore-rules',
+        '--skip-git-repo-check',
+        '--sandbox',
+        'read-only',
+        '--web-search',
+        'disabled',
+        '--no-subagents',
+        '--no-read-memories',
+        '--effort',
+        'low',
+        '--output-last-message',
+        outFile,
+        '-C',
+        tmpDir,
+        '-'
+      ]
+      const baseArgs = [
+        ...resolved.prefixArgs,
+        'exec',
+        '--skip-git-repo-check',
+        '--sandbox',
+        'read-only',
+        '--output-last-message',
+        outFile,
+        '-C',
+        tmpDir,
+        '-'
+      ]
+      const first = await spawnCliOnce({
+        command: resolved.command,
+        args: fastFlagsSupported.codex ? fastArgs : baseArgs,
+        stdinText: prompt,
+        timeoutMs,
+        cwd: tmpDir,
+        outputFile: outFile
+      })
+      if (first.text !== null || !fastFlagsSupported.codex || !first.unsupportedFlag) {
+        return first
+      }
+      fastFlagsSupported.codex = false
+      return spawnCliOnce({
+        command: resolved.command,
+        args: baseArgs,
+        stdinText: prompt,
+        timeoutMs,
+        cwd: tmpDir,
+        outputFile: outFile
+      })
+    })
+  }
+
+  // gemini
+  const useStdinForLongPrompt =
+    process.platform === 'win32' && prompt.length > WINDOWS_MAX_ARGV_PROMPT_CHARS
+  const promptArg = useStdinForLongPrompt
+    ? '请严格按标准输入中的要求直接输出结果。'
+    : prompt
+  const stdinText = useStdinForLongPrompt ? prompt : undefined
+  const fastArgs = [
+    ...resolved.prefixArgs,
+    '-p',
+    promptArg,
+    '-o',
+    'text',
+    '--approval-mode',
+    'plan',
+    '--allowed-mcp-server-names',
+    '__none__'
+  ]
+  const baseArgs = [...resolved.prefixArgs, '-p', promptArg, '-o', 'text']
+
+  return withTempWorkdir('orca-mindtree-gemini-', async (tmpDir) => {
+    const first = await spawnCliOnce({
+      command: resolved.command,
+      args: fastFlagsSupported.gemini ? fastArgs : baseArgs,
+      stdinText,
+      timeoutMs,
+      cwd: tmpDir,
+      authExitCodes: [41]
+    })
+    if (first.text !== null || !fastFlagsSupported.gemini || !first.unsupportedFlag) {
+      return first
+    }
+    fastFlagsSupported.gemini = false
+    return spawnCliOnce({
+      command: resolved.command,
+      args: baseArgs,
+      stdinText,
+      timeoutMs,
+      cwd: tmpDir,
+      authExitCodes: [41]
+    })
+  })
+}
+
+export async function runSilentLocalAi(
+  prompt: string,
+  timeoutMs: number,
+  options?: {
+    backend?: AiAssistBackend
+    runBackend?: (
+      backend: ConcreteAiAssistBackend,
+      prompt: string,
+      timeoutMs: number
+    ) => Promise<BackendRunOutcome>
+    now?: () => number
+  }
+): Promise<{ text: string | null; backendUsed?: ConcreteAiAssistBackend }> {
+  const requested = normalizeAiAssistBackend(options?.backend)
+  const runner = options?.runBackend ?? runConcreteLocalBackend
+  const nowFn = options?.now ?? (() => Date.now())
+  const candidates = selectBackendCandidateOrder(
+    requested,
+    requested === 'auto' ? lastSucceededBackend : null
+  )
+  const now = nowFn()
+
+  for (const backend of candidates) {
+    if (requested === 'auto') {
+      const blockedUntil = backendCooldownUntil.get(backend)
+      if (blockedUntil !== undefined && blockedUntil > now) {
+        continue
+      }
+    }
+
+    const outcome = await runner(backend, prompt, timeoutMs)
+    if (outcome.text !== null) {
+      backendCooldownUntil.delete(backend)
+      if (requested === 'auto') {
+        lastSucceededBackend = backend
+      }
+      return { text: outcome.text, backendUsed: backend }
+    }
+
+    if (outcome.authFailed) {
+      backendCooldownUntil.set(backend, nowFn() + AUTH_COOLDOWN_MS)
+      if (lastSucceededBackend === backend) {
+        lastSucceededBackend = null
+      }
+    }
+  }
+
+  return { text: null }
 }
 
 function parseSplitJson(raw: string): SplitCandidate[] | null {
@@ -537,18 +1142,35 @@ export function normalizeDistilledBullets(raw: string): string {
 
 export function createAiAssist(options?: {
   invokeModel?: StatelessTextModelFn
+  defaultBackend?: AiAssistBackend
   timeoutMs?: number
   distillTimeoutMs?: number
 }): AiAssist {
-  const invokeModel = options?.invokeModel ?? runSilentLocalClaude
-  const timeoutMs = options?.timeoutMs ?? 14_000
+  const customInvoke = options?.invokeModel
+  const defaultBackend = normalizeAiAssistBackend(options?.defaultBackend)
+  const timeoutMs = options?.timeoutMs ?? 45_000
   const hasExplicitDistillTimeout = options?.distillTimeoutMs !== undefined
-  const distillTimeoutMs = options?.distillTimeoutMs ?? options?.timeoutMs ?? 25_000
+  const distillTimeoutMs = options?.distillTimeoutMs ?? options?.timeoutMs ?? 45_000
+
+  async function invokeWithBackend(
+    prompt: string,
+    callTimeoutMs: number,
+    requestedBackend?: AiAssistBackend
+  ): Promise<{ text: string | null; backendUsed?: ConcreteAiAssistBackend }> {
+    const effectiveBackend =
+      requestedBackend !== undefined ? normalizeAiAssistBackend(requestedBackend) : defaultBackend
+    if (customInvoke) {
+      const text = await customInvoke(prompt, callTimeoutMs, effectiveBackend)
+      return { text }
+    }
+    return runSilentLocalAi(prompt, callTimeoutMs, { backend: effectiveBackend })
+  }
 
   async function splitFirstLevel(params: {
     rootTitle: string
     sourceText: string
     enableAi: boolean
+    backend?: AiAssistBackend
   }): Promise<AiSplitResult> {
     if (params.enableAi && params.sourceText.trim().length >= 16) {
       const prompt = [
@@ -563,11 +1185,19 @@ export function createAiAssist(options?: {
       ].join('\n')
 
       try {
-        const raw = await invokeModel(prompt, timeoutMs)
+        const { text: raw, backendUsed } = await invokeWithBackend(
+          prompt,
+          timeoutMs,
+          params.backend
+        )
         if (raw) {
           const parsed = parseSplitJson(raw)
           if (parsed && parsed.length > 0) {
-            return { candidates: parsed, source: 'ai' }
+            return {
+              candidates: parsed,
+              source: 'ai',
+              ...(backendUsed ? { backendUsed } : {})
+            }
           }
         }
       } catch {
@@ -586,6 +1216,7 @@ export function createAiAssist(options?: {
     sourceText: string
     enableAi: boolean
     mode?: 'auto' | 'heuristic'
+    backend?: AiAssistBackend
   }): Promise<AiExtractOptionsResult> {
     const cleaned = (cleanAssistantMessageForDistill(params.sourceText) || params.sourceText).trim()
     if (!cleaned) {
@@ -599,19 +1230,31 @@ export function createAiAssist(options?: {
         sourceText: cleaned
       })
       try {
-        const raw = await invokeModel(prompt, timeoutMs)
+        const { text: raw, backendUsed } = await invokeWithBackend(
+          prompt,
+          timeoutMs,
+          params.backend
+        )
         if (raw) {
           const parsed = parseParentOptionsJson(raw)
           if (parsed !== null) {
             if (parsed.length > 0) {
-              return { options: parsed, usedEngine: 'ai' }
+              return {
+                options: parsed,
+                usedEngine: 'ai',
+                ...(backendUsed ? { backendUsed } : {})
+              }
             }
             // AI explicitly returned []: respect unless deterministic heuristic finds clear >=2 options
             const heuristicCheck = extractParentOptionsHeuristic(cleaned)
             if (heuristicCheck.length >= 2) {
               return { options: heuristicCheck, usedEngine: 'heuristic' }
             }
-            return { options: [], usedEngine: 'ai' }
+            return {
+              options: [],
+              usedEngine: 'ai',
+              ...(backendUsed ? { backendUsed } : {})
+            }
           }
         }
       } catch {
@@ -660,9 +1303,13 @@ export function createAiAssist(options?: {
         const descendantCount = params.lineage?.descendants.length ?? 0
         const effectiveDistillTimeoutMs =
           !hasExplicitDistillTimeout && (descendantCount >= 8 || prompt.length > 6000)
-            ? Math.min(60_000, Math.max(distillTimeoutMs, 30_000 + descendantCount * 1_000))
+            ? Math.min(75_000, Math.max(distillTimeoutMs, 45_000 + descendantCount * 1_000))
             : distillTimeoutMs
-        const raw = await invokeModel(prompt, effectiveDistillTimeoutMs)
+        const { text: raw, backendUsed } = await invokeWithBackend(
+          prompt,
+          effectiveDistillTimeoutMs,
+          params.backend
+        )
         if (raw) {
           if (hasSubtreeInput && params.lineage) {
             // Parent node with effective bottom-most subtree leaves:
@@ -676,7 +1323,8 @@ export function createAiAssist(options?: {
             if (aiEnforced.length >= 6) {
               return {
                 conclusion: aiEnforced,
-                source: 'ai'
+                source: 'ai',
+                ...(backendUsed ? { backendUsed } : {})
               }
             }
             aiFailureReason = '本机 AI 返回内容为空或不含有效结论'
@@ -726,7 +1374,8 @@ export function createAiAssist(options?: {
               if (merged.length >= 6) {
                 return {
                   conclusion: merged,
-                  source: 'ai'
+                  source: 'ai',
+                  ...(backendUsed ? { backendUsed } : {})
                 }
               }
             }
@@ -739,7 +1388,8 @@ export function createAiAssist(options?: {
             if (normalized.length >= 6) {
               return {
                 conclusion: normalized,
-                source: 'ai'
+                source: 'ai',
+                ...(backendUsed ? { backendUsed } : {})
               }
             }
             aiFailureReason = '本机 AI 返回内容为空或不含有效结论'

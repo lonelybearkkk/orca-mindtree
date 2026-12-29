@@ -1,6 +1,7 @@
 import type {
   BotChatInfo,
   BotInfo,
+  ConcreteAiAssistBackend,
   ExtractParentOptionsResult,
   MindTree,
   MindTreeSettings,
@@ -68,6 +69,7 @@ declare module 'orca' {
       output: {
         candidates: SplitCandidate[]
         source: 'ai' | 'heuristic'
+        backendUsed?: ConcreteAiAssistBackend
         contextPreview: string
       }
     }
@@ -113,6 +115,7 @@ declare module 'orca' {
       output: {
         conclusion: string
         source: 'ai' | 'heuristic'
+        backendUsed?: ConcreteAiAssistBackend
         lastSaid: string
       }
     }

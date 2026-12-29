@@ -1,10 +1,15 @@
-import { access } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { assert, describe, test } from 'orca/testing'
 import {
+  buildAugmentedEnv,
   computeChatRuntimeMap,
   createOrcaCli,
   extractChatIdFromSendReceipt,
   formatWorktreeSelector,
+  getEnvPathKey,
+  getEnvPathValue,
   isActiveAgentState,
   isValidChatId,
   matchChatForNode,
@@ -12,6 +17,7 @@ import {
   normalizeChatId,
   parseAutomationsListOutput,
   parseWaitingBotItemsOutput,
+  resolveOrcaBinary,
   sanitizeChatHistoryMessage,
   type ExecFileFn
 } from './cli.ts'
@@ -1382,5 +1388,65 @@ describe('Orca CLI 安全封装层', () => {
     assert.deepEqual(parseAutomationsListOutput({ ok: true, result: { automations: 'bad' } }), [])
     assert.deepEqual(parseWaitingBotItemsOutput(undefined), [])
     assert.deepEqual(parseWaitingBotItemsOutput({ ok: true, result: {} }), [])
+  })
+
+  test('resolveOrcaBinary 与 buildAugmentedEnv 跨平台兼容 Windows 与 macOS/Linux', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'orca-mindtree-cli-env-'))
+    try {
+      const fakeHome = path.join(tmp, 'home')
+      const localAppData = path.join(fakeHome, 'AppData', 'Local')
+      const orcaDir = path.join(localAppData, 'Programs', 'orca', 'resources', 'bin')
+      await mkdir(orcaDir, { recursive: true })
+      const fakeOrcaExe = path.join(orcaDir, 'orca.exe')
+      await writeFile(fakeOrcaExe, 'stub', 'utf8')
+
+      // ORCA_CLI_COMMAND 优先级高于 ORCA_CLI_PATH
+      assert.equal(
+        resolveOrcaBinary({
+          platform: 'win32',
+          homedir: fakeHome,
+          env: {
+            ORCA_CLI_COMMAND: 'C:\\orca\\orca.exe',
+            ORCA_CLI_PATH: 'C:\\fallback\\orca.exe'
+          }
+        }),
+        'C:\\orca\\orca.exe'
+      )
+
+      // 无环境变量时自动命中 Windows 安装路径
+      assert.equal(
+        resolveOrcaBinary({
+          platform: 'win32',
+          homedir: fakeHome,
+          env: { LOCALAPPDATA: localAppData, Path: 'C:\\Windows\\System32' }
+        }),
+        fakeOrcaExe
+      )
+
+      // Windows 保留单一 Path 键（不产生 Path + PATH 双键）并用分号拼接
+      const winEnv = buildAugmentedEnv(
+        { Path: 'C:\\Windows\\System32', LOCALAPPDATA: localAppData },
+        { platform: 'win32', homedir: fakeHome }
+      )
+      const pathKeys = Object.keys(winEnv).filter((k) => k.toLowerCase() === 'path')
+      assert.deepEqual(pathKeys, ['Path'])
+      assert.equal(getEnvPathKey(winEnv, 'win32'), 'Path')
+      const winPathVal = getEnvPathValue(winEnv, 'win32')
+      assert.ok(winPathVal.includes('C:\\Windows\\System32'))
+      assert.ok(winPathVal.includes(path.win32.join(localAppData, 'agy', 'bin')))
+      assert.ok(winPathVal.includes(';'))
+
+      // macOS 使用 PATH 键并用冒号拼接常用 Homebrew / Antigravity 目录
+      const macEnv = buildAugmentedEnv(
+        { PATH: '/usr/bin:/bin' },
+        { platform: 'darwin', homedir: '/Users/tester' }
+      )
+      assert.equal(getEnvPathKey(macEnv, 'darwin'), 'PATH')
+      assert.ok(macEnv.PATH?.includes('/opt/homebrew/bin'))
+      assert.ok(macEnv.PATH?.includes('/Users/tester/.local/bin'))
+      assert.ok(macEnv.PATH?.includes('/Applications/Antigravity.app/Contents/Resources/app/bin'))
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
   })
 })

@@ -469,7 +469,7 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
   })
 })
 
-describe('U2 宽屏双栏派发：参考会话层级树过滤、搜索自动展开、上限 8 与非 claude/codex 引擎提示', () => {
+describe('U2 宽屏双栏派发：参考会话层级树过滤、搜索自动展开、上限 8 与非命令行引擎提示', () => {
   test('完整父子层级树支持根节点/已关闭/跨Bot/已含定论节点勾选，当前节点与无会话/脏 chatId 节点占位禁选', () => {
     let tree = createTree({
       title: '订单中心改造',
@@ -568,7 +568,7 @@ describe('U2 宽屏双栏派发：参考会话层级树过滤、搜索自动展�
     assert.ok(!onlyChat.rows.some((r) => r.node.id === 'n_target'))
   })
 
-  test('sanitizeDispatchReferenceNodeIds 上限 8 个且去重；isNonCliReferenceBotAgent 精准识别非 claude/codex 引擎且不臆造无元数据 Bot', () => {
+  test('sanitizeDispatchReferenceNodeIds 上限 8 个且去重；isNonCliReferenceBotAgent 精准识别非命令行引擎且放行 claude/codex/antigravity/agy/gemini 等', () => {
     let tree = createTree({ title: '上限测试', rootBotName: 'BotA', now: 1 })
     const ids: string[] = []
     for (let i = 1; i <= 10; i += 1) {
@@ -584,9 +584,13 @@ describe('U2 宽屏双栏派发：参考会话层级树过滤、搜索自动展�
     assert.equal(isNonCliReferenceBotAgent('claude'), false)
     assert.equal(isNonCliReferenceBotAgent('Claude'), false)
     assert.equal(isNonCliReferenceBotAgent('codex'), false)
+    assert.equal(isNonCliReferenceBotAgent('antigravity'), false)
+    assert.equal(isNonCliReferenceBotAgent('agy'), false)
+    assert.equal(isNonCliReferenceBotAgent('gemini'), false)
+    assert.equal(isNonCliReferenceBotAgent('opencode'), false)
+    assert.equal(isNonCliReferenceBotAgent('devin'), false)
     assert.equal(isNonCliReferenceBotAgent(''), false)
     assert.equal(isNonCliReferenceBotAgent(undefined), false)
-    assert.equal(isNonCliReferenceBotAgent('antigravity'), true)
     assert.equal(isNonCliReferenceBotAgent('custom-web-bot'), true)
   })
 })

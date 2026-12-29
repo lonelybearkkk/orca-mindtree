@@ -37,7 +37,9 @@ import {
   updateNode
 } from './core/tree.ts'
 import {
+  normalizeAiAssistBackend,
   normalizeUserPrefs,
+  type AiAssistBackend,
   type BotChatInfo,
   type ChatAutomationInfo,
   type ChatHistoryMessage,
@@ -189,14 +191,17 @@ async function readSettings(orca: OrcaWorkerApi): Promise<MindTreeSettings> {
   try {
     const closeChild = await orca.settings.get('closeChildChatOnDecide')
     const enableAi = await orca.settings.get('enableLocalAiAssist')
+    const aiBackend = await orca.settings.get('aiAssistBackend').catch(() => 'auto')
     return {
       closeChildChatOnDecide: typeof closeChild === 'boolean' ? closeChild : true,
-      enableLocalAiAssist: typeof enableAi === 'boolean' ? enableAi : true
+      enableLocalAiAssist: typeof enableAi === 'boolean' ? enableAi : true,
+      aiAssistBackend: normalizeAiAssistBackend(aiBackend)
     }
   } catch {
     return {
       closeChildChatOnDecide: true,
-      enableLocalAiAssist: true
+      enableLocalAiAssist: true,
+      aiAssistBackend: 'auto'
     }
   }
 }
@@ -334,6 +339,7 @@ export function registerWorkerHandlers(
     lastSaid: string
     previousConclusion?: string
     enableAi: boolean
+    aiBackend?: AiAssistBackend
     allowHeuristicFallback: boolean
     shouldAbort?: () => boolean
   }): Promise<AiDistillResult | null> {
@@ -360,6 +366,7 @@ export function registerWorkerHandlers(
       previousConclusion: params.previousConclusion,
       lineage,
       enableAi: params.enableAi,
+      backend: params.aiBackend,
       allowHeuristicFallback: params.allowHeuristicFallback
     })
   }
@@ -444,6 +451,7 @@ export function registerWorkerHandlers(
         lastSaid: node.lastSaid ?? '',
         previousConclusion: currentConclusion || undefined,
         enableAi: settings.enableLocalAiAssist,
+        aiBackend: settings.aiAssistBackend,
         allowHeuristicFallback,
         shouldAbort: () => inFlightDistillVersions.get(key) !== task.combinedVersion
       })
@@ -566,10 +574,14 @@ export function registerWorkerHandlers(
           const nextTrees = [...latestState.trees]
           nextTrees[latestIdx] = applied.tree
           await saveFullState(nextTrees, latestState.prefs, { skipCascadeDiff: true })
+          const sourceLabel =
+            distilled.source === 'ai' && distilled.backendUsed
+              ? `ai:${distilled.backendUsed}`
+              : distilled.source
           const fallbackHint =
             distilled.source === 'heuristic' && distilled.aiFailed && distilled.error
               ? `（AI 不可用已降级本地兜底：${distilled.error}）`
-              : `（${distilled.source}）`
+              : `（${sourceLabel}）`
           orca.log(
             applied.applied === 'pending'
               ? `节点「${latestNode.title}」已提炼出新版核心记录（检测到手改，已暂存待确认）`
@@ -1257,12 +1269,14 @@ export function registerWorkerHandlers(
     const result = await ai.splitFirstLevel({
       rootTitle: tree.title,
       sourceText: textToAnalyze,
-      enableAi: settings.enableLocalAiAssist
+      enableAi: settings.enableLocalAiAssist,
+      backend: settings.aiAssistBackend
     })
 
     return toCleanJson({
       candidates: result.candidates,
       source: result.source,
+      ...(result.backendUsed ? { backendUsed: result.backendUsed } : {}),
       contextPreview: textToAnalyze.slice(0, 320)
     })
   }
@@ -1421,7 +1435,8 @@ export function registerWorkerHandlers(
     }
 
     const sourceHash = crypto.createHash('sha256').update(sourceText).digest('hex').slice(0, 16)
-    const cacheKey = `${tree.id}::${parent.id}::${mode}:${settings.enableLocalAiAssist ? 1 : 0}::${sourceHash}`
+    const aiBackend = normalizeAiAssistBackend(settings.aiAssistBackend)
+    const cacheKey = `${tree.id}::${parent.id}::${mode}:${settings.enableLocalAiAssist ? 1 : 0}:${aiBackend}::${sourceHash}`
     const now = nowFn()
     const cachedEntry = parentOptionsCache.get(cacheKey)
     if (cachedEntry && cachedEntry.expiresAt > now) {
@@ -1437,7 +1452,8 @@ export function registerWorkerHandlers(
           parentTitle: parent.title,
           sourceText,
           enableAi: settings.enableLocalAiAssist,
-          mode
+          mode,
+          backend: aiBackend
         })
       : {
           options: extractParentOptionsHeuristic(sourceText),
@@ -1456,6 +1472,9 @@ export function registerWorkerHandlers(
       sourceType,
       sourcePreview: sourceText.slice(0, 2400),
       usedEngine: extracted.usedEngine,
+      ...('backendUsed' in extracted && extracted.backendUsed
+        ? { backendUsed: extracted.backendUsed }
+        : {}),
       cached: false,
       ...(warning ? { warning } : {})
     }
@@ -2044,6 +2063,7 @@ export function registerWorkerHandlers(
       lastSaid,
       previousConclusion: existingConclusion,
       enableAi: settings.enableLocalAiAssist,
+      aiBackend: settings.aiAssistBackend,
       allowHeuristicFallback: true
     })
     if (!distilled) {
@@ -2077,6 +2097,7 @@ export function registerWorkerHandlers(
     return toCleanJson({
       conclusion: finalConclusion,
       source: distilled.source,
+      ...(distilled.backendUsed ? { backendUsed: distilled.backendUsed } : {}),
       lastSaid
     })
   }

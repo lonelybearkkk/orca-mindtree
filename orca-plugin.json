@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "mindtree",
   "name": "脉络 · MindTree",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "把复杂方案拆成可视化决策树：按「问明白 / 定方案 / 改功能」派发独立 Bot 子聊窗深聊对比、自动提炼大白话结论、锁定定案后一键合回主线。",
   "icon": "assets/icon.png",
   "cover": {
@@ -65,9 +65,24 @@
       {
         "key": "enableLocalAiAssist",
         "title": "启用后台静默 AI 辅助拆叉与提炼定论",
-        "description": "优先在后台调用本机无会话单次推理拆解分叉与提炼定论，不向原聊窗发消息；不可用时自动切换为本地结构化抽取。",
+        "description": "优先在后台调用本机无会话单次推理（支持 Antigravity agy、Codex、Claude Code、Gemini CLI）拆解分叉与提炼定论，不向原聊窗发消息；不可用时自动切换为本地结构化抽取。",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "aiAssistBackend",
+        "title": "后台静默 AI 推理引擎",
+        "description": "指定拆叉、提取选项与提炼定论使用的本机 CLI 引擎；默认自动按本机可用 CLI 依次尝试（支持 Windows 与 macOS）。",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "agy", "codex", "claude", "gemini"],
+        "enumLabels": [
+          "自动选择（按本机可用 CLI 依次尝试）",
+          "Antigravity (agy)",
+          "Codex (codex)",
+          "Claude Code (claude)",
+          "Gemini CLI (gemini)"
+        ]
       }
     ]
   },

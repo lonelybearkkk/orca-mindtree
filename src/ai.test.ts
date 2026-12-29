@@ -1,10 +1,17 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { assert, describe, test } from 'orca/testing'
 import {
   buildDistillPrompt,
   buildExtractParentOptionsPrompt,
   createAiAssist,
   normalizeDistilledBullets,
-  normalizeDistilledConclusion
+  normalizeDistilledConclusion,
+  resetAiBackendRuntimeCache,
+  resolveAiBackendCommand,
+  runSilentLocalAi,
+  selectBackendCandidateOrder
 } from './ai.ts'
 import {
   buildDistillLineageContext,
@@ -19,6 +26,7 @@ import {
 } from './core/distill.ts'
 import { distillConclusionHeuristic } from './core/heuristics.ts'
 import { addChildNode, createTree, decideNode, rejectNode, updateNode } from './core/tree.ts'
+import { normalizeAiAssistBackend, type ConcreteAiAssistBackend } from './core/types.ts'
 
 const LABELED_LINE_RE = /^(\d+)\. ([\u4e00-\u9fff]{2,4})：(.+)$/
 
@@ -1140,5 +1148,235 @@ describe('后台静默 AI 全量多轮提炼与滚动前情锚点', () => {
     assert.equal(freshEmpty.source, 'heuristic')
     assertSingleNodePlainLine(freshEmpty.conclusion, 100)
     assert.match(freshEmpty.conclusion, /灰度开关/)
+  })
+})
+
+describe('跨平台多引擎静默 AI 路由（agy / codex / claude / gemini）', () => {
+  test('normalizeAiAssistBackend 与 selectBackendCandidateOrder 正确排序并记住最近成功引擎', () => {
+    assert.equal(normalizeAiAssistBackend('agy'), 'agy')
+    assert.equal(normalizeAiAssistBackend('Antigravity'), 'agy')
+    assert.equal(normalizeAiAssistBackend('CODEX'), 'codex')
+    assert.equal(normalizeAiAssistBackend('claude-code'), 'claude')
+    assert.equal(normalizeAiAssistBackend('gemini-cli'), 'gemini')
+    assert.equal(normalizeAiAssistBackend('unknown'), 'auto')
+    assert.equal(normalizeAiAssistBackend(undefined), 'auto')
+
+    assert.deepEqual(selectBackendCandidateOrder('auto'), ['claude', 'agy', 'codex', 'gemini'])
+    assert.deepEqual(selectBackendCandidateOrder('auto', 'agy'), [
+      'agy',
+      'claude',
+      'codex',
+      'gemini'
+    ])
+    assert.deepEqual(selectBackendCandidateOrder('codex', 'agy'), ['codex'])
+  })
+
+  test('runSilentLocalAi 自动跳过未登录引擎并冷却、优先复用上次成功引擎，指定后端时强制直连', async () => {
+    resetAiBackendRuntimeCache()
+    try {
+      let fakeNow = 10_000
+      const tried: ConcreteAiAssistBackend[] = []
+
+      // 1. auto: claude 未登录 -> 冷却并回退到 agy 成功
+      const first = await runSilentLocalAi('hello', 5_000, {
+        backend: 'auto',
+        now: () => fakeNow,
+        runBackend: async (backend) => {
+          tried.push(backend)
+          if (backend === 'claude') {
+            return { text: null, unsupportedFlag: false, authFailed: true }
+          }
+          if (backend === 'agy') {
+            return { text: 'from-agy', unsupportedFlag: false, authFailed: false }
+          }
+          return { text: null, unsupportedFlag: false, authFailed: false }
+        }
+      })
+      assert.equal(first.text, 'from-agy')
+      assert.equal(first.backendUsed, 'agy')
+      assert.deepEqual(tried, ['claude', 'agy'])
+
+      // 2. 下一次 auto 优先直接走 agy，不重复尝试已失败的 claude
+      tried.length = 0
+      fakeNow += 5_000
+      const second = await runSilentLocalAi('hello2', 5_000, {
+        backend: 'auto',
+        now: () => fakeNow,
+        runBackend: async (backend) => {
+          tried.push(backend)
+          return { text: `ok-${backend}`, unsupportedFlag: false, authFailed: false }
+        }
+      })
+      assert.equal(second.text, 'ok-agy')
+      assert.equal(second.backendUsed, 'agy')
+      assert.deepEqual(tried, ['agy'])
+
+      // 3. agy 临时失败（如超长 prompt 或超时）-> 跳过仍在冷却中的 claude，直接走 codex
+      tried.length = 0
+      fakeNow += 5_000
+      const third = await runSilentLocalAi('hello3', 5_000, {
+        backend: 'auto',
+        now: () => fakeNow,
+        runBackend: async (backend) => {
+          tried.push(backend)
+          if (backend === 'codex') {
+            return { text: 'from-codex', unsupportedFlag: false, authFailed: false }
+          }
+          return { text: null, unsupportedFlag: false, authFailed: false, skippedTooLong: true }
+        }
+      })
+      assert.equal(third.text, 'from-codex')
+      assert.equal(third.backendUsed, 'codex')
+      assert.deepEqual(tried, ['agy', 'codex'])
+
+      // 4. 显式指定 claude 时不受 auto 冷却影响，直接尝试 claude
+      tried.length = 0
+      const explicit = await runSilentLocalAi('hello4', 5_000, {
+        backend: 'claude',
+        now: () => fakeNow,
+        runBackend: async (backend) => {
+          tried.push(backend)
+          return { text: 'explicit-claude', unsupportedFlag: false, authFailed: false }
+        }
+      })
+      assert.equal(explicit.text, 'explicit-claude')
+      assert.equal(explicit.backendUsed, 'claude')
+      assert.deepEqual(tried, ['claude'])
+
+      // 5. 冷却期（5 分钟）过后，codex 失败时会重新尝试 claude
+      tried.length = 0
+      fakeNow += 6 * 60_000
+      const afterCooldown = await runSilentLocalAi('hello5', 5_000, {
+        backend: 'auto',
+        now: () => fakeNow,
+        runBackend: async (backend) => {
+          tried.push(backend)
+          if (backend === 'claude') {
+            return { text: 'claude-recovered', unsupportedFlag: false, authFailed: false }
+          }
+          return { text: null, unsupportedFlag: false, authFailed: false }
+        }
+      })
+      assert.equal(afterCooldown.text, 'claude-recovered')
+      assert.equal(afterCooldown.backendUsed, 'claude')
+      assert.deepEqual(tried, ['codex', 'claude'])
+    } finally {
+      resetAiBackendRuntimeCache()
+    }
+  })
+
+  test('resolveAiBackendCommand 在 Windows 下零黑窗解析 .exe 与 node.exe + .js，并支持环境变量覆盖', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'orca-mindtree-resolve-test-'))
+    try {
+      const fakeHome = path.join(tmp, 'home')
+      const localAppData = path.join(fakeHome, 'AppData', 'Local')
+      const appData = path.join(fakeHome, 'AppData', 'Roaming')
+      const nodeDir = path.join(tmp, 'nodejs')
+      const agyDir = path.join(localAppData, 'agy', 'bin')
+      const codexBinDir = path.join(fakeHome, '.codex', 'bin')
+      const codexPkgBin = path.join(fakeHome, '.local', 'codex-cli', 'node_modules', '@openai', 'codex', 'bin')
+      const geminiWrapperDir = path.join(tmp, 'winget-bin')
+      const geminiDistDir = path.join(tmp, 'gemini-pkg', 'node_modules', '@google', 'gemini-cli', 'dist')
+
+      await Promise.all([
+        mkdir(nodeDir, { recursive: true }),
+        mkdir(agyDir, { recursive: true }),
+        mkdir(codexBinDir, { recursive: true }),
+        mkdir(codexPkgBin, { recursive: true }),
+        mkdir(geminiWrapperDir, { recursive: true }),
+        mkdir(geminiDistDir, { recursive: true })
+      ])
+
+      const fakeNode = path.join(nodeDir, 'node.exe')
+      const fakeAgy = path.join(agyDir, 'agy.exe')
+      const fakeCodexJs = path.join(codexPkgBin, 'codex.js')
+      const fakeGeminiJs = path.join(geminiDistDir, 'index.js')
+      const fakeGeminiCmd = path.join(geminiWrapperDir, 'gemini.cmd')
+
+      await Promise.all([
+        writeFile(fakeNode, 'stub', 'utf8'),
+        writeFile(fakeAgy, 'stub', 'utf8'),
+        writeFile(fakeCodexJs, '// stub', 'utf8'),
+        writeFile(fakeGeminiJs, '// stub', 'utf8'),
+        writeFile(fakeGeminiCmd, `@echo off\r\nnode "${fakeGeminiJs}" %*\r\n`, 'utf8')
+      ])
+
+      const winEnv: NodeJS.ProcessEnv = {
+        Path: `${nodeDir};${geminiWrapperDir}`,
+        LOCALAPPDATA: localAppData,
+        APPDATA: appData,
+        ProgramFiles: tmp
+      }
+
+      const agyCmd = resolveAiBackendCommand('agy', {
+        env: winEnv,
+        platform: 'win32',
+        homedir: fakeHome
+      })
+      assert.deepEqual(agyCmd, { command: fakeAgy, prefixArgs: [] })
+
+      const codexCmd = resolveAiBackendCommand('codex', {
+        env: winEnv,
+        platform: 'win32',
+        homedir: fakeHome
+      })
+      assert.deepEqual(codexCmd, { command: fakeNode, prefixArgs: [fakeCodexJs] })
+
+      const geminiCmd = resolveAiBackendCommand('gemini', {
+        env: winEnv,
+        platform: 'win32',
+        homedir: fakeHome
+      })
+      assert.deepEqual(geminiCmd, { command: fakeNode, prefixArgs: [fakeGeminiJs] })
+
+      const overrideCmd = resolveAiBackendCommand('agy', {
+        env: { ...winEnv, MINDTREE_AGY_BIN: 'C:\\custom\\agy.exe' },
+        platform: 'win32',
+        homedir: fakeHome
+      })
+      assert.deepEqual(overrideCmd, { command: 'C:\\custom\\agy.exe', prefixArgs: [] })
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('createAiAssist 将 backend 参数透传至 splitFirstLevel / extractParentOptions / distillConclusion', async () => {
+    const receivedBackends: Array<string | undefined> = []
+    const ai = createAiAssist({
+      defaultBackend: 'agy',
+      invokeModel: async (_prompt, _timeoutMs, backend) => {
+        receivedBackends.push(backend)
+        if (receivedBackends.length === 1) {
+          return JSON.stringify([{ title: '分叉A', role: 'decision', prompt: '比较方案' }])
+        }
+        if (receivedBackends.length === 2) {
+          return JSON.stringify([
+            { title: '方案一', summary: '快', suggestedRole: 'decision' },
+            { title: '方案二', summary: '稳', suggestedRole: 'decision' }
+          ])
+        }
+        return '已拍板采用多引擎自动路由方案，默认兼容 agy 与 codex。'
+      }
+    })
+
+    await ai.splitFirstLevel({
+      rootTitle: '多引擎改造',
+      sourceText: '需要同时兼容 agy、codex、claude 与 gemini 四个本地静默引擎。',
+      enableAi: true
+    })
+    await ai.extractParentOptions!({
+      parentTitle: '引擎选型',
+      sourceText: '方案一用 agy；方案二用 codex。',
+      enableAi: true,
+      backend: 'codex'
+    })
+    await ai.distillConclusion({
+      nodeTitle: '定案结论',
+      lastSaid: '最终采用自动路由加手动指定后端的组合方式。',
+      enableAi: true,
+      backend: 'gemini'
+    })
+
+    assert.deepEqual(receivedBackends, ['agy', 'codex', 'gemini'])
   })
 })
