@@ -35,6 +35,7 @@ import {
   normalizeNodeRole,
   type BotChatInfo,
   type BotInfo,
+  type ConcreteAiAssistBackend,
   type ExtractParentOptionsResult,
   type MindNode,
   type MindTree,
@@ -85,7 +86,12 @@ export interface MainViewBackend {
   splitBranches(
     treeId: string,
     sourceText?: string
-  ): Promise<{ candidates: SplitCandidate[]; source: 'ai' | 'heuristic'; contextPreview: string }>
+  ): Promise<{
+    candidates: SplitCandidate[]
+    source: 'ai' | 'heuristic'
+    backendUsed?: ConcreteAiAssistBackend
+    contextPreview: string
+  }>
   extractParentOptions?(input: {
     treeId: string
     parentId: string
@@ -112,7 +118,12 @@ export interface MainViewBackend {
   distillConclusion(
     treeId: string,
     nodeId: string
-  ): Promise<{ conclusion: string; source: 'ai' | 'heuristic'; lastSaid: string }>
+  ): Promise<{
+    conclusion: string
+    source: 'ai' | 'heuristic'
+    backendUsed?: ConcreteAiAssistBackend
+    lastSaid: string
+  }>
   mergeToMain(
     treeId: string,
     nodeIds: string[],

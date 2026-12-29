@@ -1,5 +1,5 @@
 import { execFile as execFileCb } from 'node:child_process'
-import { accessSync, constants as fsConstants } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -186,43 +186,176 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-export function resolveOrcaBinary(): string {
-  const fromEnv = process.env.ORCA_CLI_PATH?.trim()
+function isExecutableFile(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  try {
+    const st = statSync(filePath)
+    if (!st.isFile()) return false
+    if (platform === 'win32') return true
+    accessSync(filePath, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function getEnvPathKey(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string {
+  if (platform === 'win32') {
+    const matched = Object.keys(env).find((key) => key.toLowerCase() === 'path')
+    return matched ?? 'Path'
+  }
+  return 'PATH'
+}
+
+export function getEnvPathValue(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const key = getEnvPathKey(env, platform)
+  return env[key] ?? env.PATH ?? env.Path ?? ''
+}
+
+export function findExecutableInEnv(
+  names: readonly string[],
+  options?: {
+    env?: NodeJS.ProcessEnv
+    extraCandidates?: readonly string[]
+    platform?: NodeJS.Platform
+  }
+): string | null {
+  const platform = options?.platform ?? process.platform
+  const env = options?.env ?? process.env
+  const pathApi = platform === 'win32' ? path.win32 : path.posix
+
+  for (const candidate of options?.extraCandidates ?? []) {
+    if (candidate && isExecutableFile(candidate, platform)) {
+      return candidate
+    }
+  }
+
+  const delimiter = platform === 'win32' ? ';' : ':'
+  const pathDirs = getEnvPathValue(env, platform)
+    .split(delimiter)
+    .map((dir) => dir.trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean)
+
+  for (const dir of pathDirs) {
+    for (const name of names) {
+      const fullPath = pathApi.join(dir, name)
+      if (isExecutableFile(fullPath, platform)) {
+        return fullPath
+      }
+    }
+  }
+
+  return null
+}
+
+export function resolveOrcaBinary(options?: {
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  homedir?: string
+}): string {
+  const env = options?.env ?? process.env
+  const platform = options?.platform ?? process.platform
+  const home = options?.homedir ?? os.homedir()
+
+  const fromEnv = env.ORCA_CLI_COMMAND?.trim() || env.ORCA_CLI_PATH?.trim()
   if (fromEnv) return fromEnv
+
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim() || path.win32.join(home, 'AppData', 'Local')
+    const programFiles = env.ProgramFiles?.trim() || env.PROGRAMFILES?.trim() || 'C:\\Program Files'
+    const found = findExecutableInEnv(['orca.exe', 'orca'], {
+      env,
+      platform,
+      extraCandidates: [
+        path.win32.join(localAppData, 'Programs', 'orca', 'resources', 'bin', 'orca.exe'),
+        path.win32.join(programFiles, 'Orca', 'resources', 'bin', 'orca.exe')
+      ]
+    })
+    return found ?? 'orca.exe'
+  }
 
   const candidates = [
     '/Applications/Orca.app/Contents/Resources/bin/orca',
-    path.join(os.homedir(), 'Applications/Orca.app/Contents/Resources/bin/orca'),
+    path.posix.join(home, 'Applications/Orca.app/Contents/Resources/bin/orca'),
     '/usr/local/bin/orca',
-    '/opt/homebrew/bin/orca'
+    '/opt/homebrew/bin/orca',
+    path.posix.join(home, '.local/bin/orca')
   ]
-  for (const candidate of candidates) {
-    try {
-      accessSync(candidate, fsConstants.X_OK)
-      return candidate
-    } catch {
-      // try next candidate
-    }
-  }
-  return 'orca'
+  const found = findExecutableInEnv(['orca'], {
+    env,
+    platform,
+    extraCandidates: candidates
+  })
+  return found ?? 'orca'
 }
 
-export function buildAugmentedEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const extraPaths = [
-    '/Applications/Orca.app/Contents/Resources/bin',
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    path.join(os.homedir(), '.local/bin')
-  ]
-  const existing = baseEnv.PATH ?? ''
-  const parts = existing.split(path.delimiter).filter(Boolean)
+export function buildAugmentedEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  options?: { platform?: NodeJS.Platform; homedir?: string }
+): NodeJS.ProcessEnv {
+  const platform = options?.platform ?? process.platform
+  const home = options?.homedir ?? os.homedir()
+  const delimiter = platform === 'win32' ? ';' : ':'
+
+  const extraPaths =
+    platform === 'win32'
+      ? (() => {
+          const localAppData =
+            baseEnv.LOCALAPPDATA?.trim() || path.win32.join(home, 'AppData', 'Local')
+          const appData = baseEnv.APPDATA?.trim() || path.win32.join(home, 'AppData', 'Roaming')
+          const programFiles =
+            baseEnv.ProgramFiles?.trim() || baseEnv.PROGRAMFILES?.trim() || 'C:\\Program Files'
+          return [
+            path.win32.join(localAppData, 'Programs', 'orca', 'resources', 'bin'),
+            path.win32.join(localAppData, 'agy', 'bin'),
+            path.win32.join(home, '.local', 'bin'),
+            path.win32.join(home, '.codex', 'bin'),
+            path.win32.join(appData, 'npm'),
+            path.win32.join(programFiles, 'nodejs')
+          ].filter((p) => existsSync(p) || options?.platform !== undefined)
+        })()
+      : [
+          '/Applications/Orca.app/Contents/Resources/bin',
+          '/Applications/Antigravity.app/Contents/Resources/app/bin',
+          '/opt/homebrew/bin',
+          '/usr/local/bin',
+          path.posix.join(home, '.local/bin'),
+          path.posix.join(home, '.antigravity/bin'),
+          path.posix.join(home, '.codex/bin'),
+          path.posix.join(home, '.npm-global/bin')
+        ]
+
+  const pathKey = getEnvPathKey(baseEnv, platform)
+  const existing = getEnvPathValue(baseEnv, platform)
+  const parts = existing.split(delimiter).filter(Boolean)
+  const seen = new Set(parts.map((p) => (platform === 'win32' ? p.toLowerCase() : p)))
+
   for (const p of extraPaths) {
-    if (!parts.includes(p)) parts.push(p)
+    const norm = platform === 'win32' ? p.toLowerCase() : p
+    if (!seen.has(norm)) {
+      seen.add(norm)
+      parts.push(p)
+    }
   }
-  return {
-    ...baseEnv,
-    PATH: parts.join(path.delimiter)
+
+  const nextEnv: NodeJS.ProcessEnv = { ...baseEnv }
+  if (platform === 'win32') {
+    for (const key of Object.keys(nextEnv)) {
+      if (key.toLowerCase() === 'path' && key !== pathKey) {
+        delete nextEnv[key]
+      }
+    }
   }
+  nextEnv[pathKey] = parts.join(delimiter)
+  return nextEnv
 }
 
 export { isValidChatId, normalizeChatId }
@@ -760,7 +893,8 @@ export function createOrcaCli(options?: {
         timeout: opts.timeout,
         maxBuffer: opts.maxBuffer,
         env: opts.env,
-        encoding: 'utf8'
+        encoding: 'utf8',
+        windowsHide: true
       })
       return { stdout: res.stdout ?? '', stderr: res.stderr ?? '' }
     })

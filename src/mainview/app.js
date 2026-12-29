@@ -86,7 +86,8 @@ const state = {
   },
   settings: {
     closeChildChatOnDecide: true,
-    enableLocalAiAssist: true
+    enableLocalAiAssist: true,
+    aiAssistBackend: 'auto'
   },
   activeTreeId: null,
   selectedNodeId: null,
@@ -670,11 +671,21 @@ export function isValidDispatchChatId(raw) {
   return true
 }
 
+const CLI_CAPABLE_REFERENCE_BOT_AGENTS = new Set([
+  'claude',
+  'codex',
+  'antigravity',
+  'agy',
+  'gemini',
+  'opencode',
+  'devin'
+])
+
 export function isNonCliReferenceBotAgent(agent) {
   if (typeof agent !== 'string') return false
   const clean = agent.trim().toLowerCase()
   if (!clean) return false
-  return clean !== 'claude' && clean !== 'codex'
+  return !CLI_CAPABLE_REFERENCE_BOT_AGENTS.has(clean)
 }
 
 export function getDispatchNodeEffectiveChatId(tree, node) {

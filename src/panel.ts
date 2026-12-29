@@ -3,6 +3,7 @@ import { buildDemoTrees } from './core/sample.ts'
 import { createTree, getSyncableNodes, normalizeTreeRoles, renameTree, searchTrees } from './core/tree.ts'
 import { formatReplyPreviewInline } from './mainview/replyPreview.js'
 import {
+  normalizeAiAssistBackend,
   normalizeUserPrefs,
   type BotChatInfo,
   type BotInfo,
@@ -34,7 +35,8 @@ const state: SidebarState = {
   },
   settings: {
     closeChildChatOnDecide: true,
-    enableLocalAiAssist: true
+    enableLocalAiAssist: true,
+    aiAssistBackend: 'auto'
   },
   activeTreeId: null,
   searchQuery: '',
@@ -138,7 +140,11 @@ function applyLoadedState(loaded: {
       enableLocalAiAssist:
         typeof loaded.settings.enableLocalAiAssist === 'boolean'
           ? loaded.settings.enableLocalAiAssist
-          : state.settings.enableLocalAiAssist
+          : state.settings.enableLocalAiAssist,
+      aiAssistBackend:
+        loaded.settings.aiAssistBackend !== undefined
+          ? normalizeAiAssistBackend(loaded.settings.aiAssistBackend)
+          : state.settings.aiAssistBackend ?? 'auto'
     }
   }
   if (loaded.prefs) {
@@ -161,15 +167,17 @@ function applyLoadedState(loaded: {
 }
 
 async function hydrateFromStorage(): Promise<void> {
-  const [rawState, closeDefault, aiEnabled] = await Promise.all([
+  const [rawState, closeDefault, aiEnabled, aiBackend] = await Promise.all([
     orca.storage.get(STORAGE_KEY).catch(() => null),
     orca.settings.get('closeChildChatOnDecide').catch(() => true),
-    orca.settings.get('enableLocalAiAssist').catch(() => true)
+    orca.settings.get('enableLocalAiAssist').catch(() => true),
+    orca.settings.get('aiAssistBackend').catch(() => 'auto')
   ])
 
   const settings: MindTreeSettings = {
     closeChildChatOnDecide: typeof closeDefault === 'boolean' ? closeDefault : true,
-    enableLocalAiAssist: typeof aiEnabled === 'boolean' ? aiEnabled : true
+    enableLocalAiAssist: typeof aiEnabled === 'boolean' ? aiEnabled : true,
+    aiAssistBackend: normalizeAiAssistBackend(aiBackend)
   }
 
   if (rawState && typeof rawState === 'object') {

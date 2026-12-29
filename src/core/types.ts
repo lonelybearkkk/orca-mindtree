@@ -150,9 +150,31 @@ export function normalizeUserPrefs(
   }
 }
 
+export type ConcreteAiAssistBackend = 'agy' | 'codex' | 'claude' | 'gemini'
+
+export type AiAssistBackend = 'auto' | ConcreteAiAssistBackend
+
+export const AI_ASSIST_BACKEND_ORDER: readonly ConcreteAiAssistBackend[] = [
+  'claude',
+  'agy',
+  'codex',
+  'gemini'
+] as const
+
+export function normalizeAiAssistBackend(raw: unknown): AiAssistBackend {
+  if (typeof raw !== 'string') return 'auto'
+  const clean = raw.trim().toLowerCase()
+  if (clean === 'agy' || clean === 'antigravity') return 'agy'
+  if (clean === 'codex') return 'codex'
+  if (clean === 'claude' || clean === 'claude-code') return 'claude'
+  if (clean === 'gemini' || clean === 'gemini-cli') return 'gemini'
+  return 'auto'
+}
+
 export interface MindTreeSettings {
   closeChildChatOnDecide: boolean
   enableLocalAiAssist: boolean
+  aiAssistBackend?: AiAssistBackend
 }
 
 export interface StoredMindTreeState {
@@ -256,6 +278,7 @@ export interface ExtractParentOptionsResult {
   sourceType: OptionExtractSourceType
   sourcePreview: string
   usedEngine: 'ai' | 'heuristic'
+  backendUsed?: ConcreteAiAssistBackend
   cached: boolean
   warning?: string
 }
