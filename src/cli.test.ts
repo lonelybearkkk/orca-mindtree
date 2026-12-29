@@ -11,12 +11,16 @@ import {
   getEnvPathKey,
   getEnvPathValue,
   isActiveAgentState,
+  isLocalDesktopWorktree,
+  isPairedServerBrowserError,
+  isPairedServerWorktree,
   isValidChatId,
   matchChatForNode,
   MINDTREE_SENDER_HANDLE,
   normalizeChatId,
   parseAutomationsListOutput,
   parseWaitingBotItemsOutput,
+  rankLocalFallbackWorktrees,
   resolveOrcaBinary,
   sanitizeChatHistoryMessage,
   type ExecFileFn
@@ -1448,5 +1452,152 @@ describe('Orca CLI 安全封装层', () => {
     } finally {
       await rm(tmp, { recursive: true, force: true })
     }
+  })
+
+  test('listWorktrees、配对服务器识别与本地回退排序精准区分 WSL/配对服务器、SSH 与本地工作区', async () => {
+    assert.equal(isPairedServerWorktree({ hostId: 'local', environmentId: 'local' }), false)
+    assert.equal(isPairedServerWorktree({ hostId: 'ssh:abc', environmentId: 'local' }), false)
+    assert.equal(
+      isPairedServerWorktree({ hostId: 'runtime:wsl-1', environmentId: 'relayed-wsl:ubuntu' }),
+      true
+    )
+    assert.equal(isPairedServerWorktree({ addressEnvironment: 'paired-server-1' }), true)
+
+    assert.equal(
+      isPairedServerBrowserError(
+        new Error('此工作区在配对服务器上运行，请使用该服务器的浏览器标签页')
+      ),
+      true
+    )
+    assert.equal(
+      isPairedServerBrowserError(
+        new Error("This workspace runs on a paired server. Use that server's browser tabs.")
+      ),
+      true
+    )
+    assert.equal(isPairedServerBrowserError(new Error('selector_not_found')), false)
+
+    const calls: string[][] = []
+    const mockExec: ExecFileFn = async (_file, args) => {
+      calls.push([...args])
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              worktrees: [
+                {
+                  worktreeId: 'wsl-repo::/home/u/proj',
+                  displayName: 'wsl-proj',
+                  workspaceKind: 'git',
+                  hostId: 'runtime:wsl-ubuntu',
+                  isActive: true,
+                  isArchived: false,
+                  environment: { id: 'relayed-wsl:ubuntu', name: 'Ubuntu' },
+                  address: { environment: 'relayed-wsl:ubuntu', worktree: 'id:wsl-repo::/home/u/proj' }
+                },
+                {
+                  worktreeId: 'ssh-repo::/srv/proj',
+                  displayName: 'ssh-proj',
+                  workspaceKind: 'git',
+                  hostId: 'ssh:h100',
+                  isActive: false,
+                  isArchived: false,
+                  environment: { id: 'local', name: 'local' }
+                },
+                {
+                  worktreeId: 'folder:plain-local',
+                  displayName: '本地文件夹',
+                  workspaceKind: 'folder-workspace',
+                  hostId: 'local',
+                  isActive: false,
+                  isArchived: false,
+                  environment: { id: 'local', name: 'local' }
+                },
+                {
+                  worktreeId: 'local-repo::C:\\proj',
+                  displayName: 'main',
+                  workspaceKind: 'git',
+                  hostId: 'local',
+                  isActive: false,
+                  isArchived: false,
+                  environment: { id: 'local', name: 'local' }
+                },
+                {
+                  worktreeId: 'folder:bot-archived',
+                  displayName: '归档Bot',
+                  bot: '归档Bot',
+                  workspaceKind: 'folder-workspace',
+                  hostId: 'local',
+                  isActive: false,
+                  isArchived: true,
+                  environment: { id: 'local', name: 'local' }
+                },
+                {
+                  worktreeId: 'folder:bot-other',
+                  displayName: '前端助手',
+                  bot: '前端助手',
+                  workspaceKind: 'folder-workspace',
+                  hostId: 'local',
+                  isActive: false,
+                  isArchived: false,
+                  environment: { id: 'local', name: 'local' }
+                },
+                {
+                  worktreeId: 'folder:bot-arch',
+                  displayName: '架构师工作区',
+                  bot: '架构助手',
+                  workspaceKind: 'folder-workspace',
+                  hostId: 'local',
+                  isActive: false,
+                  isArchived: false,
+                  environment: { id: 'local', name: 'local' }
+                }
+              ]
+            }
+          }),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'browser' && args[1] === 'tab' && args[2] === 'create') {
+        throw new Error('local_tab_failed')
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+
+    const cli = createOrcaCli({ binary: '/mock/orca', execFile: mockExec })
+    const all = await cli.listWorktrees!()
+    const active = all.find((w) => w.isActive)
+    assert.ok(active)
+    assert.equal(active.isPairedServer, true)
+    assert.equal(active.environmentName, 'Ubuntu')
+    assert.equal(isLocalDesktopWorktree(active), false)
+
+    const sshRow = all.find((w) => w.worktreeId === 'ssh-repo::/srv/proj')!
+    assert.equal(sshRow.isPairedServer, false)
+    assert.equal(isLocalDesktopWorktree(sshRow), false)
+
+    const ranked = rankLocalFallbackWorktrees(all, '架构助手')
+    assert.deepEqual(
+      ranked.map((w) => w.worktreeId),
+      ['folder:bot-arch', 'folder:bot-other', 'local-repo::C:\\proj', 'folder:plain-local']
+    )
+
+    // listWorktrees({ environment: 'local' }) passes --environment local
+    await cli.listWorktrees!({ environment: 'local' })
+    assert.deepEqual(calls.at(-1), ['worktree', 'ps', '--environment', 'local', '--json'])
+
+    // createBrowserTab with fallbackToActive: false MUST NOT retry without --worktree
+    const beforeTabCalls = calls.length
+    await assert.rejects(
+      () =>
+        cli.createBrowserTab('http://127.0.0.1:4321/mindtree?token=abc', {
+          worktreeSelector: 'folder:bot-arch',
+          focus: true,
+          fallbackToActive: false
+        }),
+      /local_tab_failed/
+    )
+    assert.equal(calls.length - beforeTabCalls, 1)
   })
 })

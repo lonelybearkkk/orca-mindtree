@@ -112,7 +112,7 @@ function getCurrentTheme(): 'light' | 'dark' {
   return document.documentElement.classList.contains('dark') ? 'dark' : 'light'
 }
 
-function showToast(message: string, isError = false): void {
+function showToast(message: string, isError = false, durationMs?: number): void {
   dom.toast.textContent = message
   dom.toast.classList.toggle('is-error', isError)
   dom.toast.hidden = false
@@ -121,7 +121,7 @@ function showToast(message: string, isError = false): void {
     () => {
       dom.toast.hidden = true
     },
-    isError ? 4200 : 2400
+    durationMs ?? (isError ? 5000 : 2400)
   )
 }
 
@@ -234,7 +234,17 @@ async function openMainView(treeId?: string): Promise<void> {
       ...(targetId ? { treeId: targetId } : {}),
       theme: getCurrentTheme()
     })
-    showToast(res.reused ? '已切换到主窗口大视图' : '已在当前主窗口打开大视图')
+    if (res.fallbackWorkspaceName) {
+      showToast(
+        res.fallbackWorkspaceActivated
+          ? `当前工作区在配对服务器上，已切换到本地工作区「${res.fallbackWorkspaceName}」${res.reused ? '的大视图' : '并打开大视图'}`
+          : `当前工作区在配对服务器上，大视图已打开在本地工作区「${res.fallbackWorkspaceName}」，请切换到该本地工作区查看`,
+        false,
+        4200
+      )
+    } else {
+      showToast(res.reused ? '已切换到主窗口大视图' : '已在当前主窗口打开大视图')
+    }
   } catch (err) {
     showToast(`打开主窗口大视图失败：${err instanceof Error ? err.message : String(err)}`, true)
   } finally {

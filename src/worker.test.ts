@@ -4161,4 +4161,405 @@ describe('MindTree Worker 端到端请求协议', () => {
       await worker.deactivate()
     }
   })
+
+  test('当前工作区位于配对服务器（WSL host）时，openMainView 自动切换本地工作区打开/复用大视图，无本地工作区时给出清晰引导', async () => {
+    const demoTrees = buildDemoTrees(1000)
+    const targetTree = demoTrees[0]
+    const cli = createMockCli()
+
+    let worktreeRows: Array<{
+      worktreeId: string
+      selector: string
+      displayName?: string
+      workspaceKind?: string
+      botName?: string
+      hostId?: string
+      environmentId?: string
+      environmentName?: string
+      isActive?: boolean
+      isArchived?: boolean
+      isPairedServer?: boolean
+    }> = [
+      {
+        worktreeId: 'wsl-repo::/home/dev/app',
+        selector: 'id:wsl-repo::/home/dev/app',
+        displayName: 'wsl-app',
+        workspaceKind: 'git',
+        hostId: 'runtime:wsl-ubuntu',
+        environmentId: 'relayed-wsl:ubuntu',
+        environmentName: 'Ubuntu',
+        isActive: true,
+        isArchived: false,
+        isPairedServer: true
+      },
+      {
+        worktreeId: 'folder:bot-other',
+        selector: 'folder:bot-other',
+        displayName: '前端助手',
+        botName: '前端助手',
+        workspaceKind: 'folder-workspace',
+        hostId: 'local',
+        environmentId: 'local',
+        environmentName: 'local',
+        isActive: false,
+        isArchived: false,
+        isPairedServer: false
+      },
+      {
+        worktreeId: 'folder:bot-root-match',
+        selector: 'folder:bot-root-match',
+        displayName: targetTree.rootBotName,
+        botName: targetTree.rootBotName,
+        workspaceKind: 'folder-workspace',
+        hostId: 'local',
+        environmentId: 'local',
+        environmentName: 'local',
+        isActive: false,
+        isArchived: false,
+        isPairedServer: false
+      }
+    ]
+
+    let allowActivate = true
+    const createCalls: Array<{
+      url: string
+      worktreeSelector?: string
+      focus?: boolean
+      fallbackToActive?: boolean
+    }> = []
+
+    const wslCli: OrcaCli = {
+      ...cli,
+      async listWorktrees(opts?: { environment?: string }) {
+        if (opts?.environment === 'local') {
+          return worktreeRows.filter((w) => !w.isPairedServer)
+        }
+        return [...worktreeRows]
+      },
+      async getActiveWorktree() {
+        return worktreeRows.find((w) => w.isActive) ?? null
+      },
+      async activateWorktree(worktreeId: string) {
+        cli.activatedWorktrees.push(worktreeId)
+        cli.callOrder.push(`activate:${worktreeId}`)
+        return allowActivate
+      },
+      async createBrowserTab(url, options) {
+        createCalls.push({ url, ...options })
+        if (!options?.worktreeSelector || options.worktreeSelector === 'id:wsl-repo::/home/dev/app') {
+          throw new Error('此工作区在配对服务器上运行，请使用该服务器的浏览器标签页')
+        }
+        const res = await cli.createBrowserTab(url, options)
+        const lastTab = cli.browserTabs.at(-1)
+        if (lastTab && options.worktreeSelector) {
+          lastTab.worktreeId = options.worktreeSelector.replace(/^id:/, '')
+        }
+        return res
+      }
+    }
+
+    const host = mockHost({
+      storage: {
+        'mindtree.state.v1': JSON.parse(
+          JSON.stringify({
+            version: 1,
+            trees: demoTrees,
+            prefs: {
+              viewMode: 'mindmap',
+              closeChildChatOnDecide: false,
+              activeTreeId: targetTree.id
+            }
+          })
+        ) as JsonValue
+      }
+    })
+
+    let handle: RegisteredWorkerHandle | null = null
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          handle = registerWorkerHandlers(orca, {
+            cli: wslCli,
+            ai: mockAi,
+            now: () => 2000,
+            backgroundSync: { enabled: false }
+          })
+        },
+        async deactivate() {
+          await handle?.dispose()
+        }
+      },
+      { host }
+    )
+
+    try {
+      // 1. Active is WSL paired server, no existing tab -> picks matching rootBotName local Bot workspace, activates first, opens tab there
+      const opened = await worker.request('mindtree.openMainView', {
+        treeId: targetTree.id,
+        theme: 'dark'
+      })
+      assert.equal(opened.ok, true)
+      assert.equal(opened.reused, false)
+      assert.equal(opened.fallbackWorkspaceName, targetTree.rootBotName)
+      assert.equal(opened.fallbackWorkspaceActivated, true)
+      assert.equal(createCalls.length, 1, '绝不应先向配对服务器工作区发起必然失败的 createBrowserTab')
+      assert.equal(createCalls[0].worktreeSelector, 'folder:bot-root-match')
+      assert.deepEqual(cli.callOrder.slice(0, 2), ['activate:folder:bot-root-match', 'create:page-1'])
+
+      // 2. User is back on WSL workspace and clicks openMainView again -> reuses existing local tab & switches workspace
+      cli.callOrder.length = 0
+      const reused = await worker.request('mindtree.openMainView', {
+        treeId: targetTree.id,
+        theme: 'dark'
+      })
+      assert.equal(reused.reused, true)
+      assert.equal(reused.browserPageId, 'page-1')
+      assert.equal(reused.fallbackWorkspaceName, targetTree.rootBotName)
+      assert.equal(reused.fallbackWorkspaceActivated, true)
+      assert.deepEqual(cli.callOrder, ['activate:folder:bot-root-match', 'switch:page-1'])
+
+      // 3. No existing tab and local workspace cannot be activated -> creates tab with fallbackToActive: false and reports activated=false
+      cli.browserTabs.length = 0
+      createCalls.length = 0
+      allowActivate = false
+      const bgOpened = await worker.request('mindtree.openMainView', { treeId: targetTree.id })
+      assert.equal(bgOpened.reused, false)
+      assert.equal(bgOpened.fallbackWorkspaceName, targetTree.rootBotName)
+      assert.equal(bgOpened.fallbackWorkspaceActivated, false)
+      assert.equal(createCalls.at(-1)?.worktreeSelector, 'folder:bot-root-match')
+      assert.equal(createCalls.at(-1)?.fallbackToActive, false)
+
+      // 4. Command palette message reflects fallback workspace guidance
+      const cmdMsg = await worker.command('mindtree.openMainView')
+      assert.match(String(cmdMsg), /配对服务器/)
+      assert.match(String(cmdMsg), new RegExp(targetTree.rootBotName))
+
+      // 5. No local workspace exists at all -> throws clear Chinese guidance error
+      cli.browserTabs.length = 0
+      worktreeRows = [worktreeRows[0]]
+      await assert.rejects(
+        () => worker.request('mindtree.openMainView', { treeId: targetTree.id }),
+        (err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err)
+          assert.match(msg, /配对服务器/)
+          assert.match(msg, /Ubuntu/)
+          assert.match(msg, /本地工作区/)
+          return true
+        }
+      )
+
+      // 6. Reactive fallback: even if activeWs lacks isPairedServer flag, catching Orca's paired-server error still switches to a local workspace
+      allowActivate = true
+      worktreeRows = [
+        {
+          worktreeId: 'wsl-repo::/home/dev/app',
+          selector: 'id:wsl-repo::/home/dev/app',
+          displayName: 'wsl-app',
+          isActive: true,
+          isArchived: false,
+          isPairedServer: false
+        },
+        {
+          worktreeId: 'folder:bot-local-reactive',
+          selector: 'folder:bot-local-reactive',
+          displayName: '本地兜底助手',
+          botName: '本地兜底助手',
+          hostId: 'local',
+          environmentId: 'local',
+          isActive: false,
+          isArchived: false,
+          isPairedServer: false
+        }
+      ]
+      createCalls.length = 0
+      const reactive = await worker.request('mindtree.openMainView', { treeId: targetTree.id })
+      assert.equal(reactive.ok, true)
+      assert.equal(reactive.fallbackWorkspaceName, '本地兜底助手')
+      assert.equal(reactive.fallbackWorkspaceActivated, true)
+      assert.equal(createCalls.length, 2)
+      assert.equal(createCalls[1].worktreeSelector, 'folder:bot-local-reactive')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('已派发节点重复派发：固定走 sendToExistingChat 复用原会话、绝不降级新开、终态自动解锁祖先、基线门控防误判自动关窗', async () => {
+    const cli = createMockCli()
+    const existingChatId = '77777777-7777-4777-8777-777777777777'
+    const refChatId = '88888888-8888-4888-8888-888888888888'
+    let clock = 10_000
+
+    let currentChats = [
+      {
+        id: existingChatId,
+        title: 'plugin:mindtree: [脉络·改功能] 子实现',
+        lastActivityAt: 5_000,
+        lastSaid: '第一轮已完成',
+        lastTurn: { state: 'settled', at: 5_000, outcome: 'success' },
+        closed: true
+      },
+      {
+        id: refChatId,
+        title: 'plugin:mindtree: [脉络·问明白] 关联调研',
+        lastActivityAt: 8_000,
+        lastSaid: '最新调研结果：需要支持幂等重试',
+        lastTurn: { state: 'settled', at: 8_000, outcome: 'success' },
+        closed: false
+      }
+    ]
+    let botList = [
+      { id: 'bot-id-tech', name: '技术主管', agent: 'claude', paused: false }
+    ]
+
+    cli.listBots = async () => botList
+    cli.listChats = async () => currentChats
+
+    let tree = createTree({ title: '续派端到端测试', rootBotName: '技术主管', now: 1_000 })
+    const pAdded = addChildNode(tree, tree.rootId, { id: 'n_parent', role: 'decision', title: '父方案', now: 1_100 })
+    tree = pAdded.tree
+    const refAdded = addChildNode(tree, tree.rootId, { id: 'n_ref', role: 'explore', title: '关联调研', now: 1_150 })
+    tree = refAdded.tree
+    tree.nodes['n_ref'].chatId = refChatId
+    tree.nodes['n_ref'].botName = '技术主管'
+    tree.nodes['n_ref'].lastActivityAt = 8_000
+
+    const leafAdded = addChildNode(tree, 'n_parent', { id: 'n_leaf', role: 'implement', title: '子实现', now: 1_200 })
+    tree = markNodeDispatched(leafAdded.tree, 'n_leaf', {
+      botName: '技术主管',
+      botId: 'bot-id-tech',
+      chatId: existingChatId,
+      chatTitle: '子实现',
+      dispatchedAt: 4_000
+    })
+    tree = updateNode(tree, 'n_leaf', { lastSaid: '第一轮已完成', lastActivityAt: 5_000, chatClosed: true }, 5_000)
+    tree = decideNode(tree, 'n_leaf', '第一轮定论', 5_100)
+    tree = decideNode(tree, 'n_parent', '父方案定论', 5_200)
+
+    const host = mockHost({
+      storage: {
+        'mindtree.state.v1': JSON.parse(
+          JSON.stringify({
+            version: 1,
+            trees: [tree],
+            prefs: {
+              viewMode: 'mindmap',
+              closeChildChatOnDecide: true,
+              autoCloseDefaultMigrated: true,
+              activeTreeId: tree.id
+            }
+          })
+        ) as JsonValue
+      }
+    })
+
+    let handle: RegisteredWorkerHandle | null = null
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          handle = registerWorkerHandlers(orca, {
+            cli,
+            now: () => clock,
+            backgroundSync: { enabled: false },
+            autoDistill: { enabled: false }
+          })
+        },
+        async deactivate() {
+          await handle?.dispose()
+        }
+      },
+      { host }
+    )
+
+    try {
+      // 1. Follow-up dispatch on locked leaf -> routes to sendToExistingChat, never sendToNewChat, unlocks leaf & parent
+      const res1 = await worker.request('mindtree.dispatchNodes', {
+        treeId: tree.id,
+        nodeIds: ['n_leaf'],
+        targetBotName: '技术主管',
+        referenceNodeIds: ['n_ref'],
+        followUpInstruction: '结合关联调研补充幂等重试逻辑'
+      })
+      assert.equal(res1.results.length, 1)
+      assert.equal(res1.results[0].ok, true)
+      assert.equal(res1.results[0].isFollowUp, true)
+      assert.equal(res1.results[0].chatId, existingChatId)
+      assert.equal(res1.results[0].dispatchCount, 2)
+      assert.deepEqual(res1.results[0].unlockedAncestorIds, ['n_parent'])
+      assert.equal(cli.sentNew.length, 0, '续派绝不能调用 sendToNewChat 新开会话')
+      assert.equal(cli.sentExisting.length, 1)
+      assert.equal(cli.sentExisting[0].chatId, existingChatId)
+      assert.match(cli.sentExisting[0].subject, /^\[脉络·续派 #2\]/)
+      assert.ok(cli.sentExisting[0].body.includes('结合关联调研补充幂等重试逻辑'))
+      assert.ok(cli.sentExisting[0].body.includes('⚠️ 上次派发后有新对话，请重新读取最新进展'))
+      assert.equal(res1.tree.nodes['n_leaf'].status, 'chatting')
+      assert.equal(res1.tree.nodes['n_parent'].status, 'todo')
+      assert.ok(res1.tree.nodes['n_leaf'].dispatchBaselineVersion)
+
+      // 2. Immediate refresh still sees old round-1 settled reply -> stays `chatting`, MUST NOT auto-close!
+      clock = 10_500
+      const staleRefresh = await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      assert.equal(staleRefresh.tree?.nodes['n_leaf'].status, 'chatting')
+      assert.equal(cli.closed.length, 0, '旧轮次快照绝不可误触发 closeChildChatOnDecide 自动关窗')
+
+      // 3. Round-2 genuine reply arrives -> flips to `waiting` and auto-closes child chat
+      clock = 16_000
+      currentChats = [
+        {
+          id: existingChatId,
+          title: 'plugin:mindtree: [脉络·改功能] 子实现',
+          lastActivityAt: 15_500,
+          lastSaid: '第二轮已补齐幂等重试逻辑并通过单测。',
+          lastTurn: { state: 'settled', at: 15_500, outcome: 'success' },
+          closed: false
+        },
+        currentChats[1]
+      ]
+      const freshRefresh = await worker.request('mindtree.refreshChatting', { treeId: tree.id })
+      assert.equal(freshRefresh.tree?.nodes['n_leaf'].status, 'waiting')
+      assert.equal(cli.closed.length, 1)
+
+      // 4. Bot renamed -> resolved transparently by stored `botId`
+      botList = [{ id: 'bot-id-tech', name: '技术总管新版', agent: 'claude', paused: false }]
+      clock = 20_000
+      const renamedRes = await worker.request('mindtree.dispatchNodes', {
+        treeId: tree.id,
+        nodeIds: ['n_leaf'],
+        targetBotName: '技术主管',
+        followUpInstruction: '改名后继续追问'
+      })
+      assert.equal(renamedRes.results[0].ok, true)
+      assert.equal(renamedRes.results[0].botName, '技术总管新版')
+      assert.equal(cli.sentNew.length, 0)
+
+      // 5. Bot deleted (neither name nor botId exists) -> hard-blocked, never falls back to sendToNewChat
+      botList = [{ id: 'other-bot', name: '别的助手', agent: 'claude', paused: false }]
+      const deletedBotRes = await worker.request('mindtree.dispatchNodes', {
+        treeId: tree.id,
+        nodeIds: ['n_leaf'],
+        targetBotName: '技术总管新版',
+        followUpInstruction: '尝试向已删Bot续发'
+      })
+      assert.equal(deletedBotRes.results[0].ok, false)
+      assert.match(deletedBotRes.results[0].error ?? '', /已不存在或已改名/)
+      assert.equal(cli.sentNew.length, 0)
+
+      // 6. Original chat missing & cannot heal -> hard-blocked, NEVER falls back to sendToNewChat
+      botList = [{ id: 'bot-id-tech', name: '技术总管新版', agent: 'claude', paused: false }]
+      currentChats = []
+      cli.sendToExistingChat = async () => {
+        throw new Error('has no such chat')
+      }
+      const missingChatRes = await worker.request('mindtree.dispatchNodes', {
+        treeId: tree.id,
+        nodeIds: ['n_leaf'],
+        targetBotName: '技术总管新版',
+        followUpInstruction: '尝试向丢失聊窗续发'
+      })
+      assert.equal(missingChatRes.results[0].ok, false)
+      assert.match(missingChatRes.results[0].error ?? '', /不存在或已不可恢复/)
+      assert.equal(cli.sentNew.length, 0, '原聊窗丢失时严禁静默降级调 sendToNewChat 新开会话')
+    } finally {
+      await worker.deactivate()
+    }
+  })
 })

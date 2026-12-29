@@ -15,6 +15,10 @@ export interface DispatchNodeResult {
   chatId?: string
   chatTitle?: string
   botName: string
+  isFollowUp?: boolean
+  healed?: boolean
+  dispatchCount?: number
+  unlockedAncestorIds?: string[]
   error?: string
 }
 
@@ -88,6 +92,7 @@ declare module 'orca' {
         nodeIds: string[]
         targetBotName: string
         referenceNodeIds?: string[]
+        followUpInstruction?: string
       }
       output: {
         tree: MindTree
@@ -141,6 +146,8 @@ declare module 'orca' {
         url: string
         reused: boolean
         browserPageId?: string
+        fallbackWorkspaceName?: string
+        fallbackWorkspaceActivated?: boolean
       }
     }
     'mindtree.getMainViewStatus': {

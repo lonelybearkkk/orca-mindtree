@@ -1,4 +1,5 @@
 import {
+  MAX_DISPATCH_HISTORY_ENTRIES,
   normalizeBranchRole,
   normalizeNodeRole,
   type BotChatInfo,
@@ -6,6 +7,7 @@ import {
   type BranchNodeRole,
   type ChatAutomationInfo,
   type ChatRuntimeState,
+  type DispatchHistoryEntry,
   type MindNode,
   type MindTree,
   type NodeDistillMeta,
@@ -128,6 +130,38 @@ export function getDefaultNodeStatus(node: Pick<MindNode, 'chatId'>): 'waiting' 
   return node.chatId && node.chatId.trim() ? 'waiting' : 'todo'
 }
 
+/**
+ * Non-destructively restores any terminal (`decided` / `rejected`) non-root ancestor along
+ * `startParentId -> ... -> root` back to its default pending status (`waiting` or `todo`).
+ * Returns the IDs of ancestors that were unlocked.
+ */
+function unlockTerminalAncestorsInMap(
+  nodes: Record<string, MindNode>,
+  rootId: string,
+  startParentId: string | null | undefined,
+  now: number
+): string[] {
+  const unlockedAncestorIds: string[] = []
+  const visited = new Set<string>()
+  let curId: string | null = startParentId ?? null
+  while (curId && !visited.has(curId)) {
+    visited.add(curId)
+    const curNode: MindNode | undefined = nodes[curId]
+    if (!curNode) break
+    const isRoot = curId === rootId || curNode.role === 'root' || curNode.parentId === null
+    if (!isRoot && isTerminalNodeStatus(curNode.status)) {
+      nodes[curId] = {
+        ...curNode,
+        status: getDefaultNodeStatus(curNode),
+        updatedAt: now
+      }
+      unlockedAncestorIds.push(curId)
+    }
+    curId = curNode.parentId
+  }
+  return unlockedAncestorIds
+}
+
 export function addChildNode(
   tree: MindTree,
   parentId: string,
@@ -169,26 +203,9 @@ export function addChildNode(
 
   // Adding a non-terminal child invalidates any locked/rejected state along the ancestor chain;
   // restore terminal ancestors back to their default pending status non-destructively.
-  const unlockedAncestorIds: string[] = []
-  if (!isTerminalNodeStatus(childStatus)) {
-    const visited = new Set<string>()
-    let curId: string | null = parentId
-    while (curId && !visited.has(curId)) {
-      visited.add(curId)
-      const curNode: MindNode | undefined = nextNodes[curId]
-      if (!curNode) break
-      const isRoot = curId === tree.rootId || curNode.role === 'root' || curNode.parentId === null
-      if (!isRoot && isTerminalNodeStatus(curNode.status)) {
-        nextNodes[curId] = {
-          ...curNode,
-          status: getDefaultNodeStatus(curNode),
-          updatedAt: now
-        }
-        unlockedAncestorIds.push(curId)
-      }
-      curId = curNode.parentId
-    }
-  }
+  const unlockedAncestorIds = !isTerminalNodeStatus(childStatus)
+    ? unlockTerminalAncestorsInMap(nextNodes, tree.rootId, parentId, now)
+    : []
 
   return {
     node,
@@ -310,6 +327,7 @@ export function updateNode(
       | 'conclusion'
       | 'rejectReason'
       | 'botName'
+      | 'botId'
       | 'chatId'
       | 'chatTitle'
       | 'chatClosed'
@@ -317,6 +335,9 @@ export function updateNode(
       | 'lastAsked'
       | 'lastActivityAt'
       | 'dispatchedAt'
+      | 'dispatchBaselineVersion'
+      | 'dispatchCount'
+      | 'dispatchHistory'
       | 'dispatchRefNodeIds'
       | 'distillMeta'
       | 'queueMeta'
@@ -357,6 +378,21 @@ export function updateNode(
       (patch.status === 'decided' || patch.status === 'rejected' || patch.status === 'chatting'))
   if (shouldClearQueueMeta) {
     delete nextNode.queueMeta
+  }
+
+  const shouldClearDispatchBaseline =
+    ('dispatchBaselineVersion' in patch && !patch.dispatchBaselineVersion) ||
+    (!('dispatchBaselineVersion' in patch) &&
+      (patch.status === 'waiting' ||
+        patch.status === 'decided' ||
+        patch.status === 'rejected' ||
+        patch.status === 'todo'))
+  if (shouldClearDispatchBaseline) {
+    delete nextNode.dispatchBaselineVersion
+  }
+
+  if ('dispatchRefNodeIds' in patch && patch.dispatchRefNodeIds === undefined) {
+    delete nextNode.dispatchRefNodeIds
   }
 
   const nextTree: MindTree = {
@@ -657,15 +693,21 @@ export function markNodeDispatched(
   nodeId: string,
   info: {
     botName: string
+    botId?: string
     chatId?: string
     chatTitle?: string
     dispatchedAt?: number
     dispatchRefNodeIds?: string[]
+    isFollowUp?: boolean
+    followUpInstruction?: string
+    dispatchBaselineVersion?: string
   }
 ): MindTree {
   const now = info.dispatchedAt ?? Date.now()
   const existing = tree.nodes[nodeId]
-  const resetMeta: NodeDistillMeta | undefined = existing?.distillMeta
+  if (!existing) return tree
+
+  const resetMeta: NodeDistillMeta | undefined = existing.distillMeta
     ? {
         ...(existing.distillMeta.subtreeSourceVersion
           ? { subtreeSourceVersion: existing.distillMeta.subtreeSourceVersion }
@@ -677,25 +719,88 @@ export function markNodeDispatched(
         updatedAt: now
       }
     : undefined
+
   const cleanRefIds = Array.isArray(info.dispatchRefNodeIds)
     ? info.dispatchRefNodeIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
     : undefined
-  return updateNode(
+  const cleanInstruction =
+    typeof info.followUpInstruction === 'string' && info.followUpInstruction.trim()
+      ? info.followUpInstruction.trim()
+      : undefined
+  const cleanBotId =
+    typeof info.botId === 'string' && info.botId.trim() ? info.botId.trim() : existing.botId
+  const cleanBaseline =
+    typeof info.dispatchBaselineVersion === 'string' && info.dispatchBaselineVersion.trim()
+      ? info.dispatchBaselineVersion.trim()
+      : undefined
+
+  const prevCount =
+    typeof existing.dispatchCount === 'number' && existing.dispatchCount > 0
+      ? existing.dispatchCount
+      : existing.chatId && existing.chatId.trim()
+        ? 1
+        : 0
+  const nextDispatchCount = prevCount + 1
+
+  const prevHistory = Array.isArray(existing.dispatchHistory) ? existing.dispatchHistory : []
+  const newHistoryEntry: DispatchHistoryEntry = {
+    dispatchedAt: now,
+    ...(cleanInstruction ? { instruction: cleanInstruction } : {}),
+    ...(cleanRefIds && cleanRefIds.length > 0 ? { refNodeIds: cleanRefIds } : {})
+  }
+  const nextDispatchHistory = [...prevHistory, newHistoryEntry].slice(-MAX_DISPATCH_HISTORY_ENTRIES)
+
+  const refIdsPatch = info.isFollowUp
+    ? { dispatchRefNodeIds: cleanRefIds && cleanRefIds.length > 0 ? cleanRefIds : undefined }
+    : cleanRefIds && cleanRefIds.length > 0
+      ? { dispatchRefNodeIds: cleanRefIds }
+      : {}
+
+  const updatedTree = updateNode(
     tree,
     nodeId,
     {
       botName: info.botName,
-      chatId: info.chatId,
-      chatTitle: info.chatTitle,
+      ...(cleanBotId ? { botId: cleanBotId } : {}),
+      chatId: info.chatId ?? existing.chatId,
+      chatTitle: info.chatTitle ?? existing.chatTitle,
       chatClosed: false,
       status: 'chatting',
       dispatchedAt: now,
-      ...(cleanRefIds && cleanRefIds.length > 0 ? { dispatchRefNodeIds: cleanRefIds } : {}),
+      dispatchBaselineVersion: cleanBaseline,
+      dispatchCount: nextDispatchCount,
+      dispatchHistory: nextDispatchHistory,
+      ...refIdsPatch,
       queueMeta: undefined,
       ...(resetMeta ? { distillMeta: resetMeta } : {})
     },
     now
   )
+
+  // Re-dispatching an existing node (or unlocking a terminal node into `chatting`) invalidates any
+  // terminal (`decided` / `rejected`) ancestor along the parent chain, aligning with `addChildNode`.
+  const shouldUnlockAncestors =
+    (Boolean(info.isFollowUp) || isTerminalNodeStatus(existing.status)) &&
+    nodeId !== updatedTree.rootId &&
+    Boolean(existing.parentId)
+  if (shouldUnlockAncestors) {
+    const nextNodes: Record<string, MindNode> = { ...updatedTree.nodes }
+    const unlockedAncestors = unlockTerminalAncestorsInMap(
+      nextNodes,
+      updatedTree.rootId,
+      existing.parentId,
+      now
+    )
+    if (unlockedAncestors.length > 0) {
+      return {
+        ...updatedTree,
+        updatedAt: now,
+        nodes: nextNodes
+      }
+    }
+  }
+
+  return updatedTree
 }
 
 export interface AutoDistillApplyResult {
@@ -1201,6 +1306,8 @@ export function applyChatStatusRefresh(
 
     let nextStatus: NodeStatus = node.status
     let nextQueueMeta: NodeQueueMeta | undefined = node.queueMeta
+    const incomingVersion = computeChatSourceVersion(matched)
+    const dispatchBaseline = node.dispatchBaselineVersion?.trim() || ''
 
     if (isManagedBranch) {
       if (isBusy) {
@@ -1210,25 +1317,49 @@ export function applyChatStatusRefresh(
         nextStatus = 'queued'
         nextQueueMeta = queueEval.queueMeta
       } else if (node.status === 'chatting') {
-        const hasNewReply =
-          incomingSaid.length > 0 &&
-          (incomingSaid !== prevSaid || incomingActivity > baselineTs)
         const turnAt = matched.lastTurn?.at ?? incomingActivity
-        const isSettledReady =
-          turnSettled &&
-          (incomingSaid.length > 0 || (dispatchedAt > 0 && turnAt >= dispatchedAt - 5_000))
-        const isHealedStuck =
-          !turnState &&
-          incomingSaid.length > 0 &&
-          prevSaid.length > 0 &&
-          incomingSaid === prevSaid &&
-          (dispatchedAt === 0 || incomingActivity >= dispatchedAt - 5_000)
+        if (dispatchBaseline) {
+          // Follow-up dispatch guard: never treat the pre-dispatch settled turn / previous `lastSaid`
+          // as completion of the new round; require a version change plus a fresh turn or reply.
+          const hasFreshVersion = Boolean(incomingVersion) && incomingVersion !== dispatchBaseline
+          const hasTurnAfterDispatch = dispatchedAt > 0 && turnAt >= dispatchedAt - 5_000
+          const hasActivityAfterDispatch = dispatchedAt > 0 && incomingActivity > dispatchedAt
+          const hasDistinctReply = incomingSaid.length > 0 && incomingSaid !== prevSaid
+          const hasNewReply =
+            incomingSaid.length > 0 &&
+            hasFreshVersion &&
+            (hasDistinctReply || hasActivityAfterDispatch || hasTurnAfterDispatch)
+          const isSettledReady =
+            turnSettled &&
+            hasFreshVersion &&
+            (hasTurnAfterDispatch || hasDistinctReply || hasActivityAfterDispatch)
 
-        if (isSettledReady || hasNewReply || isHealedStuck) {
-          nextStatus = 'waiting'
-          nextQueueMeta = queueEval.timedOutMeta
+          if (isSettledReady || hasNewReply) {
+            nextStatus = 'waiting'
+            nextQueueMeta = queueEval.timedOutMeta
+          } else {
+            nextQueueMeta = undefined
+          }
         } else {
-          nextQueueMeta = undefined
+          const hasNewReply =
+            incomingSaid.length > 0 &&
+            (incomingSaid !== prevSaid || incomingActivity > baselineTs)
+          const isSettledReady =
+            turnSettled &&
+            (incomingSaid.length > 0 || (dispatchedAt > 0 && turnAt >= dispatchedAt - 5_000))
+          const isHealedStuck =
+            !turnState &&
+            incomingSaid.length > 0 &&
+            prevSaid.length > 0 &&
+            incomingSaid === prevSaid &&
+            (dispatchedAt === 0 || incomingActivity >= dispatchedAt - 5_000)
+
+          if (isSettledReady || hasNewReply || isHealedStuck) {
+            nextStatus = 'waiting'
+            nextQueueMeta = queueEval.timedOutMeta
+          } else {
+            nextQueueMeta = undefined
+          }
         }
       } else if (node.status === 'queued') {
         nextStatus = 'waiting'
@@ -1256,7 +1387,6 @@ export function applyChatStatusRefresh(
     // Evaluate auto-distill trigger & cold-start baseline seeding for active `waiting` branches
     // Strictly excludes `queued` nodes and avoids false auto-distill on timeout fallback without a fresh reply
     if (isManagedBranch && nextStatus === 'waiting' && !isBusy) {
-      const incomingVersion = computeChatSourceVersion(matched)
       const hasContent = Boolean(incomingVersion) && (incomingSaid.length > 0 || turnSettled)
       if (hasContent) {
         const prevVersion = node.distillMeta?.sourceVersion
@@ -1334,6 +1464,9 @@ export function applyChatStatusRefresh(
       }
       if (!nextQueueMeta) {
         delete updatedNode.queueMeta
+      }
+      if (nextStatus !== 'chatting') {
+        delete updatedNode.dispatchBaselineVersion
       }
       nextNodes[node.id] = updatedNode
     }

@@ -1866,4 +1866,117 @@ describe('MindTree 核心树模型与布局', () => {
     assert.equal(rejectedQ.nodes['q_child'].status, 'rejected')
     assert.equal(rejectedQ.nodes['q_child'].queueMeta, undefined)
   })
+
+  test('重复派发（续派）状态机：记录轮次与历史（上限 15 条）、终态续派自动解锁祖先、基线门控严防旧 settled 回复秒翻 waiting', () => {
+    let tree = createTree({ title: '续派状态机测试', rootBotName: '技术主管', now: 1_000 })
+    const parentAdded = addChildNode(tree, tree.rootId, {
+      id: 'n_parent',
+      role: 'decision',
+      title: '父议题',
+      now: 1_100
+    })
+    tree = parentAdded.tree
+    const leafAdded = addChildNode(tree, 'n_parent', {
+      id: 'n_leaf',
+      role: 'implement',
+      title: '子实现',
+      now: 1_200
+    })
+    tree = leafAdded.tree
+
+    // 1. First dispatch
+    tree = markNodeDispatched(tree, 'n_leaf', {
+      botName: '技术主管',
+      botId: 'bot-uuid-1',
+      chatId: 'aaaa1111-1111-4111-8111-111111111111',
+      chatTitle: '子实现',
+      dispatchedAt: 2_000,
+      dispatchRefNodeIds: [tree.rootId]
+    })
+    assert.equal(tree.nodes['n_leaf'].dispatchCount, 1)
+    assert.equal(tree.nodes['n_leaf'].botId, 'bot-uuid-1')
+    assert.equal(tree.nodes['n_leaf'].dispatchHistory?.length, 1)
+
+    // First round completes and both leaf & parent are locked (`decided`)
+    const round1Chat = {
+      id: 'aaaa1111-1111-4111-8111-111111111111',
+      title: '子实现',
+      lastActivityAt: 3_000,
+      lastSaid: '第一轮已完成，核心改动已落地。',
+      lastTurn: { state: 'settled', at: 3_000, outcome: 'success' },
+      closed: true
+    }
+    const r1 = applyChatStatusRefresh(tree, { 技术主管: [round1Chat] }, 3_100)
+    tree = r1.tree
+    assert.equal(tree.nodes['n_leaf'].status, 'waiting')
+
+    tree = decideNode(tree, 'n_leaf', '第一轮定论', 3_200)
+    tree = decideNode(tree, 'n_parent', '父级已定案', 3_300)
+    assert.equal(tree.nodes['n_leaf'].status, 'decided')
+    assert.equal(tree.nodes['n_parent'].status, 'decided')
+
+    // 2. Follow-up dispatch on terminal node must unlock both leaf and locked parent ancestor,
+    //    and persist `dispatchBaselineVersion` to block stale round-1 settled snapshots
+    const baseline = computeChatSourceVersion(round1Chat)
+    tree = markNodeDispatched(tree, 'n_leaf', {
+      botName: '技术主管',
+      botId: 'bot-uuid-1',
+      chatId: 'aaaa1111-1111-4111-8111-111111111111',
+      chatTitle: '子实现',
+      dispatchedAt: 10_000,
+      isFollowUp: true,
+      followUpInstruction: '结合最新参考会话补查边界条件',
+      dispatchBaselineVersion: baseline,
+      dispatchRefNodeIds: []
+    })
+    assert.equal(tree.nodes['n_leaf'].status, 'chatting')
+    assert.equal(tree.nodes['n_leaf'].chatClosed, false)
+    assert.equal(tree.nodes['n_leaf'].dispatchCount, 2)
+    assert.equal(tree.nodes['n_leaf'].dispatchBaselineVersion, baseline)
+    assert.equal(tree.nodes['n_leaf'].dispatchRefNodeIds, undefined, '续派本轮未勾参考会话应清空上次勾选')
+    assert.equal(tree.nodes['n_leaf'].dispatchHistory?.length, 2)
+    assert.equal(tree.nodes['n_leaf'].dispatchHistory?.[1].instruction, '结合最新参考会话补查边界条件')
+    assert.equal(tree.nodes['n_parent'].status, 'todo', '已锁定父节点必须同步解锁，严禁保留非法树态')
+
+    // 3. Immediate poll still sees old round-1 settled reply -> MUST stay `chatting`, NOT flip to `waiting`
+    const stalePoll = applyChatStatusRefresh(
+      tree,
+      { 技术主管: [{ ...round1Chat, closed: false }] },
+      10_500
+    )
+    assert.equal(stalePoll.tree.nodes['n_leaf'].status, 'chatting')
+    assert.equal(stalePoll.waitingNodeIds.length, 0)
+    assert.equal(stalePoll.distillCandidates.length, 0)
+    assert.equal(stalePoll.tree.nodes['n_leaf'].dispatchBaselineVersion, baseline)
+
+    // 4. Genuine round-2 settled reply arrives -> flips cleanly to `waiting`, clears baseline, queues distill
+    const round2Chat = {
+      id: 'aaaa1111-1111-4111-8111-111111111111',
+      title: '子实现',
+      lastActivityAt: 15_000,
+      lastSaid: '第二轮已结合新上下文补齐边界条件校验。',
+      lastTurn: { state: 'settled', at: 15_000, outcome: 'success' },
+      closed: false
+    }
+    const freshPoll = applyChatStatusRefresh(stalePoll.tree, { 技术主管: [round2Chat] }, 15_200)
+    assert.equal(freshPoll.tree.nodes['n_leaf'].status, 'waiting')
+    assert.deepEqual(freshPoll.waitingNodeIds, ['n_leaf'])
+    assert.equal(freshPoll.tree.nodes['n_leaf'].dispatchBaselineVersion, undefined)
+    assert.ok(freshPoll.distillCandidates.some((c) => c.nodeId === 'n_leaf'))
+
+    // 5. History cap at 15 entries
+    let capTree = freshPoll.tree
+    for (let i = 0; i < 20; i += 1) {
+      capTree = markNodeDispatched(capTree, 'n_leaf', {
+        botName: '技术主管',
+        chatId: 'aaaa1111-1111-4111-8111-111111111111',
+        dispatchedAt: 20_000 + i * 100,
+        isFollowUp: true,
+        followUpInstruction: `第${i + 3}轮追加`
+      })
+    }
+    assert.equal(capTree.nodes['n_leaf'].dispatchCount, 22)
+    assert.equal(capTree.nodes['n_leaf'].dispatchHistory?.length, 15)
+    assert.equal(capTree.nodes['n_leaf'].dispatchHistory?.[14].instruction, '第22轮追加')
+  })
 })

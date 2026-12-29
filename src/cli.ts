@@ -48,6 +48,75 @@ export interface ActiveWorktreeInfo {
   selector: string
   displayName?: string
   workspaceKind?: string
+  botName?: string
+  hostId?: string
+  environmentId?: string
+  environmentName?: string
+  isActive?: boolean
+  isArchived?: boolean
+  isPairedServer?: boolean
+}
+
+export const PAIRED_SERVER_BROWSER_ERR_RE =
+  /配对服务器|paired server|server['’]s browser tabs|该服务器的浏览器标签页/i
+
+export function isPairedServerBrowserError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '')
+  return PAIRED_SERVER_BROWSER_ERR_RE.test(msg)
+}
+
+export function isPairedServerWorktree(info: {
+  hostId?: string | null
+  environmentId?: string | null
+  addressEnvironment?: string | null
+}): boolean {
+  const envId = info.environmentId?.trim() || ''
+  if (envId && envId !== 'local') return true
+
+  const addrEnv = info.addressEnvironment?.trim() || ''
+  if (addrEnv && addrEnv !== 'local') return true
+
+  const hostId = info.hostId?.trim() || ''
+  if (!hostId || hostId === 'local') return false
+  // SSH targets run through the local desktop runtime (no --environment flag);
+  // paired servers and WSL hosts use non-local hostIds such as runtime:/wsl:/relayed-wsl:.
+  if (hostId.startsWith('ssh:')) return false
+  return true
+}
+
+export function isLocalDesktopWorktree(
+  info: Pick<ActiveWorktreeInfo, 'hostId' | 'environmentId' | 'isPairedServer'>
+): boolean {
+  if (info.isPairedServer) return false
+  const envId = info.environmentId?.trim() || ''
+  if (envId && envId !== 'local') return false
+  const hostId = info.hostId?.trim() || ''
+  if (hostId && hostId !== 'local') return false
+  return true
+}
+
+export function rankLocalFallbackWorktrees(
+  worktrees: readonly ActiveWorktreeInfo[],
+  preferredBotName?: string
+): ActiveWorktreeInfo[] {
+  const cleanPreferred = preferredBotName?.trim() || ''
+  const localOnly = worktrees.filter((w) => !w.isArchived && isLocalDesktopWorktree(w))
+  const tierOf = (w: ActiveWorktreeInfo): number => {
+    if (
+      cleanPreferred &&
+      (w.botName === cleanPreferred ||
+        (w.worktreeId.startsWith('folder:') && w.displayName === cleanPreferred))
+    ) {
+      return 0
+    }
+    if (w.botName) return 1
+    if (!w.worktreeId.startsWith('folder:')) return 2
+    return 3
+  }
+  return localOnly
+    .map((w, idx) => ({ w, idx, tier: tierOf(w) }))
+    .sort((a, b) => (a.tier !== b.tier ? a.tier - b.tier : a.idx - b.idx))
+    .map((item) => item.w)
 }
 
 export interface BrowserTabInfo {
@@ -87,11 +156,12 @@ export interface OrcaCli {
     body: string
   ): Promise<{ raw: unknown }>
   getActiveWorktree(): Promise<ActiveWorktreeInfo | null>
+  listWorktrees?(options?: { environment?: string }): Promise<ActiveWorktreeInfo[]>
   activateWorktree?(worktreeId: string): Promise<boolean>
   listBrowserTabs(worktreeSelector?: string): Promise<BrowserTabInfo[]>
   createBrowserTab(
     url: string,
-    options?: { worktreeSelector?: string; focus?: boolean }
+    options?: { worktreeSelector?: string; focus?: boolean; fallbackToActive?: boolean }
   ): Promise<{ browserPageId?: string }>
   switchBrowserTab(
     pageId: string,
@@ -296,7 +366,7 @@ export function stripChatSenderPrefix(title: string): string {
 
 export function stripMindTreeSubjectPrefix(title: string): string {
   return stripChatSenderPrefix(title)
-    .replace(/^\[脉络(?:·[^\]\s]+|合回\s*#\d+)\]\s*/, '')
+    .replace(/^\[脉络(?:·续派\s*#\d+|·[^\]\s]+|合回\s*#\d+)\]\s*/, '')
     .trim()
 }
 
@@ -1325,25 +1395,72 @@ export function createOrcaCli(options?: {
     }
   }
 
-  async function getActiveWorktree(): Promise<ActiveWorktreeInfo | null> {
+  function parseWorktreeRow(row: Record<string, unknown>): ActiveWorktreeInfo | null {
+    if (typeof row.worktreeId !== 'string') return null
+    const worktreeId = row.worktreeId.trim()
+    if (!worktreeId) return null
+
+    const envObj =
+      row.environment && typeof row.environment === 'object'
+        ? (row.environment as Record<string, unknown>)
+        : null
+    const addrObj =
+      row.address && typeof row.address === 'object'
+        ? (row.address as Record<string, unknown>)
+        : null
+
+    const hostId =
+      typeof row.hostId === 'string' && row.hostId.trim() ? row.hostId.trim() : undefined
+    const addressEnvironment =
+      typeof addrObj?.environment === 'string' && addrObj.environment.trim()
+        ? addrObj.environment.trim()
+        : undefined
+    const environmentId =
+      typeof envObj?.id === 'string' && envObj.id.trim() ? envObj.id.trim() : addressEnvironment
+    const environmentName =
+      typeof envObj?.name === 'string' && envObj.name.trim() ? envObj.name.trim() : environmentId
+    const botName = typeof row.bot === 'string' && row.bot.trim() ? row.bot.trim() : undefined
+
+    return {
+      worktreeId,
+      selector: formatWorktreeSelector(worktreeId),
+      displayName: typeof row.displayName === 'string' ? row.displayName : undefined,
+      workspaceKind: typeof row.workspaceKind === 'string' ? row.workspaceKind : undefined,
+      ...(botName ? { botName } : {}),
+      ...(hostId ? { hostId } : {}),
+      ...(environmentId ? { environmentId } : {}),
+      ...(environmentName ? { environmentName } : {}),
+      isActive: row.isActive === true,
+      isArchived: row.isArchived === true,
+      isPairedServer: isPairedServerWorktree({ hostId, environmentId, addressEnvironment })
+    }
+  }
+
+  async function listWorktrees(options?: { environment?: string }): Promise<ActiveWorktreeInfo[]> {
     try {
-      const parsed = (await callOrcaJson(['worktree', 'ps', '--json'])) as {
+      const args = ['worktree', 'ps']
+      if (options?.environment?.trim()) {
+        args.push('--environment', options.environment.trim())
+      }
+      args.push('--json')
+      const parsed = (await callOrcaJson(args)) as {
         result?: { worktrees?: Array<Record<string, unknown>> }
       } | null
       const rows = parsed?.result?.worktrees ?? []
-      const active = rows.find((w) => w.isActive === true && typeof w.worktreeId === 'string')
-      if (!active || typeof active.worktreeId !== 'string') return null
-      const worktreeId = active.worktreeId.trim()
-      if (!worktreeId) return null
-      return {
-        worktreeId,
-        selector: formatWorktreeSelector(worktreeId),
-        displayName: typeof active.displayName === 'string' ? active.displayName : undefined,
-        workspaceKind: typeof active.workspaceKind === 'string' ? active.workspaceKind : undefined
+      const results: ActiveWorktreeInfo[] = []
+      for (const row of rows) {
+        const info = parseWorktreeRow(row)
+        if (info) results.push(info)
       }
+      return results
     } catch {
-      return null
+      return []
     }
+  }
+
+  async function getActiveWorktree(): Promise<ActiveWorktreeInfo | null> {
+    const rows = await listWorktrees()
+    return rows.find((w) => w.isActive === true) ?? null
   }
 
   async function activateWorktree(worktreeId: string): Promise<boolean> {
@@ -1363,21 +1480,16 @@ export function createOrcaCli(options?: {
 
     // Folder / Bot workspaces cannot use `orca worktree activate`; locate via `worktree ps`
     try {
-      const parsed = (await callOrcaJson(['worktree', 'ps', '--json'])) as {
-        result?: {
-          worktrees?: Array<{
-            worktreeId?: unknown
-            displayName?: unknown
-            isActive?: unknown
-          }>
-        }
-      } | null
-      const rows = parsed?.result?.worktrees ?? []
-      const row = rows.find((w) => typeof w.worktreeId === 'string' && w.worktreeId.trim() === cleanId)
+      let rows = await listWorktrees()
+      let row = rows.find((w) => w.worktreeId === cleanId)
+      if (!row) {
+        rows = await listWorktrees({ environment: 'local' })
+        row = rows.find((w) => w.worktreeId === cleanId)
+      }
       if (row?.isActive === true) return true
 
       // 1. Bot folder workspace: focus an already-open chat (or home chat) to switch active workspace
-      const botName = typeof row?.displayName === 'string' ? row.displayName.trim() : ''
+      const botName = row?.botName?.trim() || row?.displayName?.trim() || ''
       if (botName) {
         try {
           const openChats = await listChats(botName, false)
@@ -1452,7 +1564,7 @@ export function createOrcaCli(options?: {
 
   async function createBrowserTab(
     url: string,
-    opts?: { worktreeSelector?: string; focus?: boolean }
+    opts?: { worktreeSelector?: string; focus?: boolean; fallbackToActive?: boolean }
   ): Promise<{ browserPageId?: string }> {
     const buildArgs = (includeWorktree: boolean): string[] => {
       const args = ['browser', 'tab', 'create', '--url', url]
@@ -1472,7 +1584,7 @@ export function createOrcaCli(options?: {
         result?: { browserPageId?: unknown }
       } | null
     } catch (err) {
-      if (!opts?.worktreeSelector) throw err
+      if (!opts?.worktreeSelector || opts.fallbackToActive === false) throw err
       // Fallback: omit --worktree so Orca opens the tab in the currently focused desktop workspace
       parsed = (await callOrcaJson(buildArgs(false))) as {
         result?: { browserPageId?: unknown }
@@ -1538,6 +1650,7 @@ export function createOrcaCli(options?: {
     sendToNewChat,
     sendToExistingChat,
     getActiveWorktree,
+    listWorktrees,
     activateWorktree,
     listBrowserTabs,
     createBrowserTab,

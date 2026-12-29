@@ -48,6 +48,14 @@ export interface ChatHistoryResult {
   state?: string
 }
 
+export interface DispatchHistoryEntry {
+  dispatchedAt: number
+  instruction?: string
+  refNodeIds?: string[]
+}
+
+export const MAX_DISPATCH_HISTORY_ENTRIES = 15
+
 export interface MindNode {
   id: string
   parentId: string | null
@@ -59,6 +67,7 @@ export interface MindNode {
   conclusion: string
   rejectReason: string
   botName?: string
+  botId?: string
   chatId?: string
   chatTitle?: string
   chatClosed?: boolean
@@ -66,6 +75,9 @@ export interface MindNode {
   lastAsked?: string
   lastActivityAt?: number
   dispatchedAt?: number
+  dispatchBaselineVersion?: string
+  dispatchCount?: number
+  dispatchHistory?: DispatchHistoryEntry[]
   dispatchRefNodeIds?: string[]
   distillMeta?: NodeDistillMeta
   queueMeta?: NodeQueueMeta

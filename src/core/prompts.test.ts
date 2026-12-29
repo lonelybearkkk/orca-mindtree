@@ -7,6 +7,7 @@ import {
 } from './heuristics.ts'
 import {
   buildDispatchPayload,
+  buildFollowUpDispatchPayload,
   buildMergeItems,
   formatMergeSummary,
   MAX_DISPATCH_LOCKED_CHARS,
@@ -1110,6 +1111,78 @@ describe('方案 T1 附带参考会话（标准 orca_session_id + 按需读取�
     assert.ok(!resolved.some((r) => r.node.id === 'self'), '必须排除自身节点')
     assert.equal(resolved[7].node.id, 'ref_8')
     assert.ok(!resolved.some((r) => r.node.id === 'ref_9'), '超过 8 个必须截断')
+  })
+
+  test('buildFollowUpDispatchPayload 生成轻量追加派发包并标注有更新参考会话，且提炼清洗保留本轮追加正文', () => {
+    let tree = createTree({
+      title: '缓存架构升级',
+      rootBotName: '技术主管',
+      rootChatId: '00000000-0000-4000-8000-000000000000',
+      now: 1_000
+    })
+
+    const lockedSib = addChildNode(tree, tree.rootId, {
+      id: 'n_locked',
+      role: 'decision',
+      title: '淘汰策略选型',
+      now: 1_100
+    })
+    tree = decideNode(lockedSib.tree, 'n_locked', '统一采用 LRU + 主动过期。', 1_200)
+    tree.nodes['n_locked'].chatId = '11111111-1111-4111-8111-111111111111'
+    tree.nodes['n_locked'].botName = '架构师Bot'
+    tree.nodes['n_locked'].lastActivityAt = 5_000
+
+    const staleRef = addChildNode(tree, tree.rootId, {
+      id: 'n_old_ref',
+      role: 'explore',
+      title: '旧压测数据',
+      now: 1_150
+    })
+    tree = staleRef.tree
+    tree.nodes['n_old_ref'].chatId = '22222222-2222-4222-8222-222222222222'
+    tree.nodes['n_old_ref'].botName = '技术主管'
+    tree.nodes['n_old_ref'].lastActivityAt = 2_000
+
+    const target = addChildNode(tree, tree.rootId, {
+      id: 'n_target',
+      role: 'implement',
+      title: '改造缓存写入链路',
+      prompt: '原始任务说明',
+      now: 1_300
+    })
+    tree = target.tree
+    tree.nodes['n_target'].chatId = '33333333-3333-4333-8333-333333333333'
+    tree.nodes['n_target'].botName = '技术主管'
+    tree.nodes['n_target'].dispatchedAt = 3_000
+    tree.nodes['n_target'].dispatchCount = 2
+
+    const followUp = buildFollowUpDispatchPayload(tree, 'n_target', {
+      targetBotName: '技术主管',
+      referenceNodeIds: ['n_locked', 'n_old_ref', 'n_target'],
+      followUpInstruction: '结合淘汰策略最新讨论，补充热点 key 击穿保护。'
+    })
+
+    assert.equal(followUp.subject, '[脉络·续派 #3] 改造缓存写入链路')
+    assert.ok(!followUp.body.includes('# 前情提要'), '续派轻量包不得重灌完整前情提要')
+    assert.ok(followUp.body.includes('# 🔁 脉络追加派发（第 3 轮 · 继续原会话）'))
+    assert.ok(followUp.body.includes('## 📝 本轮追加要求'))
+    assert.ok(followUp.body.includes('结合淘汰策略最新讨论，补充热点 key 击穿保护。'))
+    assert.ok(followUp.body.includes('## 📎 附带参考会话（按需读取）'))
+    assert.ok(followUp.body.includes('⚠️ 上次派发后有新对话，请重新读取最新进展'))
+    assert.ok(followUp.body.includes('orca_session_id:11111111-1111-4111-8111-111111111111'))
+    assert.ok(!followUp.body.includes('orca_session_id:33333333-3333-4333-8333-333333333333'), '必须排除当前节点自身')
+    assert.ok(followUp.body.includes('## 🔒 已有已锁定定论'))
+    assert.ok(followUp.body.includes('统一采用 LRU + 主动过期'))
+
+    // Verify distill sanitization strips template shells / refs / locked decisions while keeping user instruction
+    const transported = `──── From: PLUGIN:MINDTREE (handoff) ────\nSubject: ${followUp.subject}\n\n${followUp.body}`
+    const cleaned = sanitizeChatHistoryMessage('user', transported)
+    assert.ok(cleaned.includes('结合淘汰策略最新讨论，补充热点 key 击穿保护。'))
+    assert.ok(!cleaned.includes('脉络追加派发'))
+    assert.ok(!cleaned.includes('附带参考会话'))
+    assert.ok(!cleaned.includes('orca agent read'))
+    assert.ok(!cleaned.includes('已有已锁定定论'))
+    assert.ok(!cleaned.includes('期望回复方式'))
   })
 })
 

@@ -166,6 +166,8 @@ export interface DispatchReferenceTreeRow {
   hasValidChat: boolean
   isTarget: boolean
   selectable: boolean
+  wasPreviouslySelected: boolean
+  isUpdatedSinceLastDispatch: boolean
   hasConclusion: boolean
   chatClosed: boolean
   isCrossBot: boolean
@@ -179,6 +181,7 @@ export interface DispatchReferenceTreeResult {
   rows: DispatchReferenceTreeRow[]
   totalSelectableCount: number
   expandableIds: string[]
+  updatedSelectableIds: string[]
 }
 
 export function buildDispatchReferenceTreeRows(
@@ -190,6 +193,8 @@ export function buildDispatchReferenceTreeRows(
     collapsedIds?: Set<string> | string[]
     selectedIds?: Set<string> | string[]
     targetBotName?: string
+    lastDispatchedAt?: number
+    prevRefNodeIds?: Set<string> | string[]
   }
 ): DispatchReferenceTreeResult
 
@@ -202,13 +207,18 @@ export function sanitizeDispatchReferenceNodeIds(
 export type DispatchTargetResolution =
   | {
       ok: true
+      mode: 'initial' | 'followup'
       node: MindNode
       nodeIds: [string]
       defaultBotName: string
+      isTerminal: boolean
+      isBusy: boolean
+      chatClosed: boolean
+      dispatchRound: number
     }
   | {
       ok: false
-      reason: 'missing' | 'root' | 'already-dispatched' | 'decided' | 'rejected'
+      reason: 'missing' | 'root' | 'decided' | 'rejected'
       message: string
       node?: MindNode
     }
@@ -216,17 +226,19 @@ export type DispatchTargetResolution =
 export type DispatchRequestPayloadResult =
   | {
       ok: true
+      mode: 'initial' | 'followup'
       node: MindNode
       body: {
         treeId: string
         nodeIds: [string]
         targetBotName: string
         referenceNodeIds?: string[]
+        followUpInstruction?: string
       }
     }
   | {
       ok: false
-      reason: 'missing' | 'root' | 'already-dispatched' | 'decided' | 'rejected'
+      reason: 'missing' | 'root' | 'decided' | 'rejected'
       message: string
       node?: MindNode
     }
@@ -240,7 +252,8 @@ export function buildDispatchRequestPayload(
   tree: MindTree | null | undefined,
   targetNodeId: string | null | undefined,
   targetBotName?: string,
-  referenceNodeIds?: string[]
+  referenceNodeIds?: string[],
+  options?: { followUpInstruction?: string }
 ): DispatchRequestPayloadResult
 
 export interface DispatchModalDocElementLike {
@@ -252,6 +265,7 @@ export interface DispatchModalDocElementLike {
   dataset: Record<string, string>
   value?: string
   type?: string
+  rows?: number
   hidden?: boolean
   disabled?: boolean
   checked?: boolean
@@ -283,19 +297,24 @@ export function createDispatchModalElements(
   doc: DispatchModalDocumentLike,
   tree: MindTree,
   targetNodes: MindNode[],
-  defaultBotName?: string
+  defaultBotName?: string,
+  options?: { mode?: 'initial' | 'followup' }
 ): {
   wrap: DispatchModalDocElementLike
   leftCol: DispatchModalDocElementLike
   rightCol: DispatchModalDocElementLike
+  followupNotice: DispatchModalDocElementLike
   targetField: DispatchModalDocElementLike
   botField: DispatchModalDocElementLike
   botSelect: DispatchModalDocElementLike
   botHint: DispatchModalDocElementLike
+  followupField: DispatchModalDocElementLike | null
+  followupTextarea: DispatchModalDocElementLike | null
   refPanel: DispatchModalDocElementLike
   refCountPill: DispatchModalDocElementLike
   refSearchInput: DispatchModalDocElementLike
   onlyChatCheckbox: DispatchModalDocElementLike
+  btnSelectUpdatedRefs: DispatchModalDocElementLike | null
   btnExpandToggle: DispatchModalDocElementLike
   btnClearRefs: DispatchModalDocElementLike
   refChipsBar: DispatchModalDocElementLike
@@ -303,7 +322,10 @@ export function createDispatchModalElements(
   previewField: DispatchModalDocElementLike
   previewStats: DispatchModalDocElementLike
   previewBox: DispatchModalDocElementLike
+  emptyGuardHint: DispatchModalDocElementLike
   primaryNode: MindNode
+  isFollowUp: boolean
+  nextDispatchRound: number
 }
 
 export interface FinalizeCloseResultLike {

@@ -696,7 +696,7 @@ export function getDispatchNodeEffectiveChatId(tree, node) {
 
 export function buildDispatchReferenceTreeRows(tree, options = {}) {
   if (!tree || !tree.nodes || !tree.rootId || !tree.nodes[tree.rootId]) {
-    return { rows: [], totalSelectableCount: 0, expandableIds: [] }
+    return { rows: [], totalSelectableCount: 0, expandableIds: [], updatedSelectableIds: [] }
   }
 
   const targetSet = new Set(Array.isArray(options.targetNodeIds) ? options.targetNodeIds : [])
@@ -708,6 +708,14 @@ export function buildDispatchReferenceTreeRows(tree, options = {}) {
       : new Set(Array.isArray(options.collapsedIds) ? options.collapsedIds : [])
   const targetBotName =
     typeof options.targetBotName === 'string' ? options.targetBotName.trim() : ''
+  const lastDispatchedAt =
+    typeof options.lastDispatchedAt === 'number' && options.lastDispatchedAt > 0
+      ? options.lastDispatchedAt
+      : 0
+  const prevRefSet =
+    options.prevRefNodeIds instanceof Set
+      ? options.prevRefNodeIds
+      : new Set(Array.isArray(options.prevRefNodeIds) ? options.prevRefNodeIds : [])
 
   // Build defensive extra-children map in case any node has parentId not listed in childrenOrder
   const extraChildrenByParent = new Map()
@@ -726,6 +734,7 @@ export function buildDispatchReferenceTreeRows(tree, options = {}) {
 
   const visited = new Set()
   let totalSelectableCount = 0
+  const updatedSelectableIds = []
 
   function buildNode(id, depth, ancestorTitles) {
     if (!id || visited.has(id)) return null
@@ -745,7 +754,14 @@ export function buildDispatchReferenceTreeRows(tree, options = {}) {
       (isRoot && tree.rootBotName ? String(tree.rootBotName).trim() : '')
     const isTarget = targetSet.has(id)
     const selectable = !isTarget && hasValidChat
+    const wasPreviouslySelected = selectable && prevRefSet.has(id)
+    const isUpdatedSinceLastDispatch =
+      selectable &&
+      lastDispatchedAt > 0 &&
+      typeof node.lastActivityAt === 'number' &&
+      node.lastActivityAt > lastDispatchedAt
     if (selectable) totalSelectableCount += 1
+    if (isUpdatedSinceLastDispatch) updatedSelectableIds.push(id)
 
     const rawConclusion = typeof node.conclusion === 'string' ? node.conclusion.trim() : ''
     const hasConclusion = Boolean(rawConclusion && !PLACEHOLDER_CONCLUSION_RE.test(rawConclusion))
@@ -782,6 +798,8 @@ export function buildDispatchReferenceTreeRows(tree, options = {}) {
       hasValidChat,
       isTarget,
       selectable,
+      wasPreviouslySelected,
+      isUpdatedSinceLastDispatch,
       hasConclusion,
       chatClosed,
       isCrossBot,
@@ -795,7 +813,7 @@ export function buildDispatchReferenceTreeRows(tree, options = {}) {
 
   const rootEntry = buildNode(tree.rootId, 0, [])
   if (!rootEntry) {
-    return { rows: [], totalSelectableCount: 0, expandableIds: [] }
+    return { rows: [], totalSelectableCount: 0, expandableIds: [], updatedSelectableIds: [] }
   }
 
   const rows = []
@@ -823,6 +841,8 @@ export function buildDispatchReferenceTreeRows(tree, options = {}) {
       hasValidChat: entry.hasValidChat,
       isTarget: entry.isTarget,
       selectable: entry.selectable,
+      wasPreviouslySelected: entry.wasPreviouslySelected,
+      isUpdatedSinceLastDispatch: entry.isUpdatedSinceLastDispatch,
       hasConclusion: entry.hasConclusion,
       chatClosed: entry.chatClosed,
       isCrossBot: entry.isCrossBot,
@@ -840,7 +860,7 @@ export function buildDispatchReferenceTreeRows(tree, options = {}) {
   }
 
   flatten(rootEntry)
-  return { rows, totalSelectableCount, expandableIds }
+  return { rows, totalSelectableCount, expandableIds, updatedSelectableIds }
 }
 
 export function resolveDispatchTarget(tree, targetNodeId) {
@@ -860,12 +880,20 @@ export function resolveDispatchTarget(tree, targetNodeId) {
       message: '主线根节点本身即为主会话，请先选中一个具体分叉节点再派发'
     }
   }
+  const defaultBotName = (node.botName && String(node.botName).trim()) || tree.rootBotName || ''
   if (node.chatId && String(node.chatId).trim()) {
+    const prevCount =
+      typeof node.dispatchCount === 'number' && node.dispatchCount > 0 ? node.dispatchCount : 1
     return {
-      ok: false,
-      reason: 'already-dispatched',
+      ok: true,
+      mode: 'followup',
       node,
-      message: `当前节点「${node.title}」已派发并绑定聊窗，可直接点击「↗ 进入原聊窗」继续聊`
+      nodeIds: [node.id],
+      defaultBotName,
+      isTerminal: node.status === 'decided' || node.status === 'rejected',
+      isBusy: node.status === 'chatting' || node.status === 'queued',
+      chatClosed: Boolean(node.chatClosed),
+      dispatchRound: prevCount + 1
     }
   }
   if (node.status === 'decided') {
@@ -886,9 +914,14 @@ export function resolveDispatchTarget(tree, targetNodeId) {
   }
   return {
     ok: true,
+    mode: 'initial',
     node,
     nodeIds: [node.id],
-    defaultBotName: (node.botName && String(node.botName).trim()) || tree.rootBotName || ''
+    defaultBotName,
+    isTerminal: false,
+    isBusy: false,
+    chatClosed: false,
+    dispatchRound: 1
   }
 }
 
@@ -916,19 +949,34 @@ export function sanitizeDispatchReferenceNodeIds(tree, excludeNodeIds, reference
   return out
 }
 
-export function buildDispatchRequestPayload(tree, targetNodeId, targetBotName, referenceNodeIds) {
+export function buildDispatchRequestPayload(
+  tree,
+  targetNodeId,
+  targetBotName,
+  referenceNodeIds,
+  options = {}
+) {
   const resolved = resolveDispatchTarget(tree, targetNodeId)
   if (!resolved.ok) return resolved
-  const bot = (typeof targetBotName === 'string' && targetBotName.trim()) || resolved.defaultBotName
+  const bot =
+    resolved.mode === 'followup'
+      ? resolved.defaultBotName
+      : (typeof targetBotName === 'string' && targetBotName.trim()) || resolved.defaultBotName
   const cleanRefIds = sanitizeDispatchReferenceNodeIds(tree, [resolved.node.id], referenceNodeIds)
+  const cleanInstruction =
+    resolved.mode === 'followup' && typeof options?.followUpInstruction === 'string'
+      ? options.followUpInstruction.trim()
+      : ''
   return {
     ok: true,
+    mode: resolved.mode,
     node: resolved.node,
     body: {
       treeId: tree.id,
       nodeIds: [resolved.node.id],
       targetBotName: bot,
-      ...(cleanRefIds.length > 0 ? { referenceNodeIds: cleanRefIds } : {})
+      ...(cleanRefIds.length > 0 ? { referenceNodeIds: cleanRefIds } : {}),
+      ...(cleanInstruction ? { followUpInstruction: cleanInstruction } : {})
     }
   }
 }
@@ -959,6 +1007,7 @@ export function renderDispatchReferenceTree(doc, container, rows, options = {}) 
     if (row.isTarget) classes.push('is-current')
     else if (!row.hasValidChat) classes.push('is-no-chat')
     if (row.isAncestorContextOnly) classes.push('is-ancestor-only')
+    if (row.isUpdatedSinceLastDispatch) classes.push('is-updated-row')
     if (selectedSet.has(row.node.id)) classes.push('is-selected')
     item.className = classes.join(' ')
     item.dataset.nodeId = row.node.id
@@ -1023,6 +1072,25 @@ export function renderDispatchReferenceTree(doc, container, rows, options = {}) 
       noChatBadge.textContent = '无会话'
       badges.appendChild(noChatBadge)
     } else {
+      if (row.wasPreviouslySelected && row.isUpdatedSinceLastDispatch) {
+        const comboBadge = doc.createElement('span')
+        comboBadge.className = 'mv-ref-badge is-prev-updated'
+        comboBadge.textContent = '🆕 上次已选·有更新'
+        comboBadge.title = '上次派发已勾选过此参考会话，且之后产生了新对话'
+        badges.appendChild(comboBadge)
+      } else if (row.isUpdatedSinceLastDispatch) {
+        const updBadge = doc.createElement('span')
+        updBadge.className = 'mv-ref-badge is-updated'
+        updBadge.textContent = '🆕 有更新'
+        updBadge.title = '该节点在上次派发后产生了新对话'
+        badges.appendChild(updBadge)
+      } else if (row.wasPreviouslySelected) {
+        const prevBadge = doc.createElement('span')
+        prevBadge.className = 'mv-ref-badge is-prev-selected'
+        prevBadge.textContent = '上次已选'
+        prevBadge.title = '上次派发曾附带此参考会话'
+        badges.appendChild(prevBadge)
+      }
       if (row.botName) {
         const botBadge = doc.createElement('span')
         botBadge.className = row.isCrossBot ? 'mv-ref-badge is-bot is-cross-bot' : 'mv-ref-badge is-bot'
@@ -1053,26 +1121,49 @@ export function renderDispatchReferenceTree(doc, container, rows, options = {}) 
   }
 }
 
-export function createDispatchModalElements(doc, tree, targetNodes, defaultBotName) {
+export function createDispatchModalElements(doc, tree, targetNodes, defaultBotName, options = {}) {
   const isSingle = targetNodes.length === 1
   const primaryNode = targetNodes[0]
   const targetNodeIds = targetNodes.map((n) => n.id)
   const fallbackBot = defaultBotName || tree.rootBotName || ''
+  const isFollowUp =
+    options?.mode === 'followup' ||
+    (isSingle &&
+      options?.mode !== 'initial' &&
+      Boolean(primaryNode?.chatId && String(primaryNode.chatId).trim()))
+  const prevDispatchCount =
+    typeof primaryNode?.dispatchCount === 'number' && primaryNode.dispatchCount > 0
+      ? primaryNode.dispatchCount
+      : primaryNode?.chatId && String(primaryNode.chatId).trim()
+        ? 1
+        : 0
+  const nextDispatchRound = isFollowUp ? Math.max(2, prevDispatchCount + 1) : 1
 
   const wrap = doc.createElement('div')
-  wrap.className = 'mv-dispatch-grid'
+  wrap.className = isFollowUp ? 'mv-dispatch-grid is-followup' : 'mv-dispatch-grid'
 
-  // Left Column (~52%): compact target + bot selector on top, full-height reference session tree below
+  // Left Column (~52%): compact target + bot selector (+ optional follow-up input) on top, full-height reference session tree below
   const leftCol = doc.createElement('div')
   leftCol.className = 'mv-dispatch-col-left'
 
   const topCompact = doc.createElement('div')
   topCompact.className = 'mv-dispatch-top-compact'
 
+  const followupNotice = doc.createElement('div')
+  followupNotice.className = 'mv-dispatch-notice-stack'
+  followupNotice.hidden = true
+  if (isFollowUp) {
+    topCompact.appendChild(followupNotice)
+  }
+
   const targetField = doc.createElement('div')
   targetField.className = 'mv-field'
   targetField.innerHTML = `<label class="mv-label">${
-    isSingle ? '当前派发节点' : `本次新建待派发子分叉（${targetNodes.length} 个）`
+    isFollowUp
+      ? `继续派发节点（第 ${nextDispatchRound} 轮 · 复用原会话）`
+      : isSingle
+        ? '当前派发节点'
+        : `本次新建待派发子分叉（${targetNodes.length} 个）`
   }</label>`
 
   const targetList = doc.createElement('div')
@@ -1082,10 +1173,18 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
     card.className = 'mv-dispatch-target-card'
     card.dataset.nodeId = node.id
     const nodeRoleMeta = getRoleMeta(node.role, false)
+    const chatStateHtml = isFollowUp
+      ? `<div class="mv-dispatch-target-meta">${
+          node.chatClosed
+            ? '原聊窗：已关闭（发送时自动恢复原历史并续发）'
+            : '原聊窗：打开中（在已有会话中追加执行）'
+        }</div>`
+      : ''
     card.innerHTML =
       `<div class="mv-dispatch-target-head">` +
       `<span class="mv-role-pill ${nodeRoleMeta.badgeClass}">${nodeRoleMeta.icon} ${nodeRoleMeta.shortLabel}</span>` +
       `<span>${escapeHtml(node.title)}</span></div>` +
+      chatStateHtml +
       (node.prompt ? `<div class="mv-muted mv-dispatch-target-prompt">${escapeHtml(node.prompt)}</div>` : '')
     targetList.appendChild(card)
   }
@@ -1093,11 +1192,16 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
 
   const botField = doc.createElement('div')
   botField.className = 'mv-field'
-  botField.innerHTML = `<label class="mv-label">派发目标 Bot（默认继承主线，支持跨 Bot 派发）</label>`
+  botField.innerHTML = `<label class="mv-label">${
+    isFollowUp
+      ? '原会话所属 Bot（已锁定，继续在原聊窗执行）'
+      : '派发目标 Bot（默认继承主线，支持跨 Bot 派发）'
+  }</label>`
   const botSelect = doc.createElement('select')
   botSelect.className = 'mv-select'
+  botSelect.disabled = isFollowUp
   botSelect.innerHTML = `<option value="${escapeHtml(fallbackBot)}">${escapeHtml(fallbackBot)}${
-    fallbackBot === tree.rootBotName ? '（主线默认）' : ''
+    isFollowUp ? '（原会话已锁定）' : fallbackBot === tree.rootBotName ? '（主线默认）' : ''
   }</option>`
   botField.appendChild(botSelect)
 
@@ -1106,7 +1210,24 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
   botHint.hidden = true
   botField.appendChild(botHint)
 
-  topCompact.append(targetField, botField)
+  let followupField = null
+  let followupTextarea = null
+  if (isFollowUp) {
+    followupField = doc.createElement('div')
+    followupField.className = 'mv-field'
+    const fLabel = doc.createElement('label')
+    fLabel.className = 'mv-label'
+    fLabel.textContent = '📝 本轮追加要求 / 补充说明（可选）'
+    followupTextarea = doc.createElement('textarea')
+    followupTextarea.className = 'mv-textarea mv-dispatch-followup-input'
+    followupTextarea.rows = 2
+    followupTextarea.placeholder =
+      '说明本轮想让 Bot 结合最新参考上下文具体核查、补充或改动什么（留空则默认让 Bot 结合勾选的参考会话与已锁定定论继续推进）…'
+    followupField.append(fLabel, followupTextarea)
+    topCompact.append(targetField, botField, followupField)
+  } else {
+    topCompact.append(targetField, botField)
+  }
 
   // Reference sessions tree panel (full height in left column)
   const refPanel = doc.createElement('div')
@@ -1150,6 +1271,16 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
   const refActionsRight = doc.createElement('div')
   refActionsRight.className = 'mv-dispatch-ref-actions'
 
+  let btnSelectUpdatedRefs = null
+  if (isFollowUp) {
+    btnSelectUpdatedRefs = doc.createElement('button')
+    btnSelectUpdatedRefs.type = 'button'
+    btnSelectUpdatedRefs.className = 'mv-link-btn mv-dispatch-ref-btn mv-dispatch-ref-updated-btn'
+    btnSelectUpdatedRefs.textContent = '✨ 一键勾选有更新'
+    btnSelectUpdatedRefs.disabled = true
+    refActionsRight.appendChild(btnSelectUpdatedRefs)
+  }
+
   const btnExpandToggle = doc.createElement('button')
   btnExpandToggle.type = 'button'
   btnExpandToggle.className = 'mv-link-btn mv-dispatch-ref-btn'
@@ -1178,7 +1309,13 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
 
   const initialTreeData = buildDispatchReferenceTreeRows(tree, {
     targetNodeIds,
-    targetBotName: fallbackBot
+    targetBotName: fallbackBot,
+    ...(isFollowUp
+      ? {
+          lastDispatchedAt: primaryNode?.dispatchedAt,
+          prevRefNodeIds: primaryNode?.dispatchRefNodeIds
+        }
+      : {})
   })
   renderDispatchReferenceTree(doc, refTreeBox, initialTreeData.rows, {
     selectedIds: new Set(),
@@ -1186,6 +1323,12 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
   })
   if (initialTreeData.expandableIds.length === 0) {
     btnExpandToggle.disabled = true
+  }
+  if (btnSelectUpdatedRefs) {
+    const updCount = initialTreeData.updatedSelectableIds.length
+    btnSelectUpdatedRefs.textContent =
+      updCount > 0 ? `✨ 一键勾选有更新 (${updCount})` : '✨ 暂无新更新'
+    btnSelectUpdatedRefs.disabled = updCount === 0
   }
 
   refPanel.append(refHead, refToolbar, refChipsBar, refTreeBox)
@@ -1202,9 +1345,11 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
   previewHead.className = 'mv-dispatch-preview-head'
   const previewLabel = doc.createElement('label')
   previewLabel.className = 'mv-label'
-  previewLabel.textContent = isSingle
-    ? '自动拼接的「前情提要」预览'
-    : '自动拼接的「前情提要」预览（首张新建分叉）'
+  previewLabel.textContent = isFollowUp
+    ? '本次「追加派发」消息预览（发往原会话）'
+    : isSingle
+      ? '自动拼接的「前情提要」预览'
+      : '自动拼接的「前情提要」预览（首张新建分叉）'
   const previewStats = doc.createElement('span')
   previewStats.className = 'mv-dispatch-preview-stats'
   previewStats.textContent = '0 字 · 附带 0 个会话'
@@ -1212,8 +1357,13 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
 
   const previewBox = doc.createElement('div')
   previewBox.className = 'mv-preview-box'
-  previewBox.textContent = '正在生成前情提要预览…'
-  previewField.append(previewHead, previewBox)
+  previewBox.textContent = isFollowUp ? '正在生成追加派发消息预览…' : '正在生成前情提要预览…'
+
+  const emptyGuardHint = doc.createElement('div')
+  emptyGuardHint.className = 'mv-dispatch-empty-guard'
+  emptyGuardHint.hidden = true
+
+  previewField.append(previewHead, previewBox, emptyGuardHint)
   rightCol.appendChild(previewField)
 
   wrap.append(leftCol, rightCol)
@@ -1222,14 +1372,18 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
     wrap,
     leftCol,
     rightCol,
+    followupNotice,
     targetField,
     botField,
     botSelect,
     botHint,
+    followupField,
+    followupTextarea,
     refPanel,
     refCountPill,
     refSearchInput,
     onlyChatCheckbox,
+    btnSelectUpdatedRefs,
     btnExpandToggle,
     btnClearRefs,
     refChipsBar,
@@ -1237,7 +1391,10 @@ export function createDispatchModalElements(doc, tree, targetNodes, defaultBotNa
     previewField,
     previewStats,
     previewBox,
-    primaryNode
+    emptyGuardHint,
+    primaryNode,
+    isFollowUp,
+    nextDispatchRound
   }
 }
 
@@ -3058,6 +3215,54 @@ function openNodeContextMenu(tree, node, clientX, clientY) {
   })
   dom.nodeContextMenu.appendChild(addChildBtn)
 
+  const hasBoundChat = Boolean(latestNode.chatId && String(latestNode.chatId).trim() && latestNode.botName)
+  if (hasBoundChat) {
+    const followUpSub = isTerminal
+      ? '自动解锁并继续在原聊窗执行'
+      : latestNode.status === 'chatting' || latestNode.status === 'queued'
+        ? '排队追加到原聊窗'
+        : latestNode.chatClosed
+          ? '自动恢复原聊窗并续发'
+          : '在原会话追加上下文与要求'
+    const followUpBtn = document.createElement('button')
+    followUpBtn.type = 'button'
+    followUpBtn.className = 'mv-menu-item'
+    followUpBtn.setAttribute('role', 'menuitem')
+    followUpBtn.innerHTML =
+      `<span class="mv-menu-item-label">🔁 继续派发（原会话）</span>` +
+      `<span class="mv-menu-item-sub">${followUpSub}</span>`
+    followUpBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      closeNodeContextMenu()
+      void openDispatchModal(latestTree, latestNode.id)
+    })
+    dom.nodeContextMenu.appendChild(followUpBtn)
+
+    const jumpChatBtn = document.createElement('button')
+    jumpChatBtn.type = 'button'
+    jumpChatBtn.className = 'mv-menu-item'
+    jumpChatBtn.setAttribute('role', 'menuitem')
+    jumpChatBtn.innerHTML = `<span class="mv-menu-item-label">↗ 进入原聊窗</span>`
+    jumpChatBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      closeNodeContextMenu()
+      void handleOpenNodeChat(latestTree, latestNode.id)
+    })
+    dom.nodeContextMenu.appendChild(jumpChatBtn)
+  } else if (!isTerminal) {
+    const dispatchBtn = document.createElement('button')
+    dispatchBtn.type = 'button'
+    dispatchBtn.className = 'mv-menu-item'
+    dispatchBtn.setAttribute('role', 'menuitem')
+    dispatchBtn.innerHTML = `<span class="mv-menu-item-label">🚀 派给 Bot</span>`
+    dispatchBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      closeNodeContextMenu()
+      void openDispatchModal(latestTree, latestNode.id)
+    })
+    dom.nodeContextMenu.appendChild(dispatchBtn)
+  }
+
   const resetBtn = document.createElement('button')
   resetBtn.type = 'button'
   resetBtn.className = 'mv-menu-item'
@@ -3159,17 +3364,47 @@ function renderInspector(tree) {
   }
 
   const hasBoundChat = Boolean(node.chatId && node.botName)
+  const dispatchCount =
+    typeof node.dispatchCount === 'number' && node.dispatchCount > 0
+      ? node.dispatchCount
+      : hasBoundChat
+        ? 1
+        : 0
   if (node.botName) {
-    dom.inspChatChip.textContent = hasBoundChat
-      ? `🤖 ${node.botName}${node.chatClosed ? ' · 聊窗已关闭' : ' · 已绑定聊窗'}`
-      : `🤖 ${node.botName} · 未派发`
+    const roundSuffix = hasBoundChat && dispatchCount > 1 ? ` · 第 ${dispatchCount} 轮` : ''
+    const stateSuffix = hasBoundChat
+      ? node.chatClosed
+        ? ' · 已关闭'
+        : dispatchCount > 1
+          ? ''
+          : ' · 已绑定聊窗'
+      : ' · 未派发'
+    const fullChip = `🤖 ${node.botName}${roundSuffix}${stateSuffix}`
+    dom.inspChatChip.textContent = fullChip
+    dom.inspChatChip.title = hasBoundChat
+      ? `${node.botName} · 已派发 ${dispatchCount} 次 · ${node.chatClosed ? '原聊窗已关闭（进入或继续派发时自动恢复）' : '原聊窗打开中'}`
+      : fullChip
   } else {
     dom.inspChatChip.textContent = '🤖 未指定 Bot'
+    dom.inspChatChip.title = ''
   }
 
   const isTerminal = isTerminalNodeStatus(node.status)
   dom.btnInspJump.hidden = !hasBoundChat
-  dom.btnInspDispatch.hidden = isRoot || hasBoundChat || isTerminal
+  dom.btnInspJump.textContent = !isRoot && hasBoundChat ? '↗ 原聊窗' : '↗ 进入原聊窗'
+  dom.btnInspJump.title = '打开并切回该节点绑定的原聊窗'
+
+  const canFollowUp = !isRoot && hasBoundChat
+  const canInitialDispatch = !isRoot && !hasBoundChat && !isTerminal
+  dom.btnInspDispatch.hidden = !(canFollowUp || canInitialDispatch)
+  if (canFollowUp) {
+    dom.btnInspDispatch.textContent = '🔁 继续派发'
+    dom.btnInspDispatch.title =
+      '在当前节点原聊窗中继续派发（可附带最新参考会话与本轮追加要求，不新开会话）'
+  } else {
+    dom.btnInspDispatch.textContent = '🚀 派给 Bot'
+    dom.btnInspDispatch.title = '为当前节点创建独立 Bot 子聊窗并派发任务'
+  }
 
   const inspQueueInfo = !isRoot ? buildQueueBannerInfo(node) : null
   if (inspQueueInfo) {
@@ -4947,25 +5182,31 @@ function openAddChildModal(tree, parentId) {
   window.requestAnimationFrame(() => titleInput.focus())
 }
 
-async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotName) {
+async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotName, options = {}) {
   const isSingle = targetNodes.length === 1
   const fixedNodeIds = targetNodes.map((n) => n.id)
   const fallbackBot = defaultBotName || latestTree.rootBotName
   const {
     wrap,
+    followupNotice,
     botSelect,
     botHint,
+    followupTextarea,
     refCountPill,
     refSearchInput,
     onlyChatCheckbox,
+    btnSelectUpdatedRefs,
     btnExpandToggle,
     btnClearRefs,
     refChipsBar,
     refTreeBox,
     previewStats,
     previewBox,
-    primaryNode
-  } = createDispatchModalElements(document, latestTree, targetNodes, fallbackBot)
+    emptyGuardHint,
+    primaryNode,
+    isFollowUp,
+    nextDispatchRound
+  } = createDispatchModalElements(document, latestTree, targetNodes, fallbackBot, options)
 
   // Always start blank on every modal open (zero pre-selection)
   const selectedRefIds = []
@@ -4973,15 +5214,41 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
   let searchQuery = ''
   let onlyWithChat = false
   let loadedBots = Array.isArray(state.botsCache) ? [...state.botsCache] : []
+  let botsLoadedFromServer = false
+  let botMissingBlocked = false
+  let emptySendArmed = false
   let previewSeq = 0
+  let previewDebounceTimer = null
   let modalClosed = false
   let lastExpandableIds = []
+  let lastUpdatedSelectableIds = []
 
-  const getCurrentTargetBot = () => botSelect.value || fallbackBot
+  const getCurrentTargetBot = () => (isFollowUp ? fallbackBot : botSelect.value || fallbackBot)
+  const getFollowUpInstruction = () =>
+    followupTextarea && typeof followupTextarea.value === 'string'
+      ? followupTextarea.value.trim()
+      : ''
 
-  const updateBotHint = () => {
+  const defaultSendLabel = isFollowUp ? '🔁 发送到原会话' : '🚀 立即派发'
+
+  const resetEmptySendGuard = () => {
+    emptySendArmed = false
+    if (emptyGuardHint) {
+      emptyGuardHint.hidden = true
+      emptyGuardHint.textContent = ''
+    }
+    if (!botMissingBlocked && btnSend && !btnSend.dataset.sending) {
+      btnSend.textContent = defaultSendLabel
+    }
+  }
+
+  const updateNoticeAndBotGuard = () => {
     const selectedName = getCurrentTargetBot()
-    const botMeta = loadedBots.find((b) => b.name === selectedName)
+    const botMeta =
+      loadedBots.find((b) => b.name === selectedName) ||
+      (isFollowUp && primaryNode?.botId
+        ? loadedBots.find((b) => b.id === primaryNode.botId)
+        : undefined)
     const agent = botMeta && typeof botMeta.agent === 'string' ? botMeta.agent.trim() : ''
     if (isNonCliReferenceBotAgent(agent)) {
       botHint.textContent = `💡 提示：该 Bot（${agent}）可能不支持自动命令行读取参考会话。`
@@ -4989,6 +5256,54 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     } else {
       botHint.textContent = ''
       botHint.hidden = true
+    }
+
+    if (!isFollowUp || !followupNotice) {
+      botMissingBlocked = false
+      return
+    }
+
+    const notices = []
+    const isMissingBot =
+      botsLoadedFromServer && loadedBots.length > 0 && Boolean(selectedName) && !botMeta
+    botMissingBlocked = isMissingBot
+
+    if (isMissingBot) {
+      notices.push({
+        tone: 'danger',
+        text: `❌ 原绑定 Bot「${selectedName}」已不存在或已改名，无法向原会话继续派发（已阻断，不会新开会话）。`
+      })
+    } else if (botMeta && botMeta.paused) {
+      notices.push({
+        tone: 'warn',
+        text: `⏸️ 原会话所属 Bot「${botMeta.name}」当前处于暂停状态，消息送达后可能暂不会自动执行。`
+      })
+    }
+
+    if (primaryNode.status === 'decided' || primaryNode.status === 'rejected') {
+      const statusText = primaryNode.status === 'decided' ? '已锁定定案' : '已否决'
+      notices.push({
+        tone: 'unlock',
+        text: `🔓 当前节点为「${statusText}」，发送后将自动解除本节点（及已锁定上级）的锁定状态，并切回「聊着呢」继续执行。`
+      })
+    } else if (primaryNode.status === 'chatting' || primaryNode.status === 'queued') {
+      notices.push({
+        tone: 'warn',
+        text: '⏳ 原会话当前正在运行/排队中，本轮消息将排队在当前轮次之后执行。'
+      })
+    }
+
+    followupNotice.innerHTML = ''
+    followupNotice.hidden = notices.length === 0
+    for (const item of notices) {
+      const bar = document.createElement('div')
+      bar.className = `mv-dispatch-notice is-${item.tone}`
+      bar.textContent = item.text
+      followupNotice.appendChild(bar)
+    }
+
+    if (btnSend && !btnSend.dataset.sending) {
+      btnSend.disabled = botMissingBlocked
     }
   }
 
@@ -5039,15 +5354,36 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       onlyWithChat,
       collapsedIds,
       selectedIds: new Set(selectedRefIds),
-      targetBotName: getCurrentTargetBot()
+      targetBotName: getCurrentTargetBot(),
+      ...(isFollowUp
+        ? {
+            lastDispatchedAt: primaryNode?.dispatchedAt,
+            prevRefNodeIds: primaryNode?.dispatchRefNodeIds
+          }
+        : {})
     })
     lastExpandableIds = treeData.expandableIds
+    lastUpdatedSelectableIds = treeData.updatedSelectableIds || []
     renderDispatchReferenceTree(document, refTreeBox, treeData.rows, {
       selectedIds: new Set(selectedRefIds),
       totalSelectableCount: treeData.totalSelectableCount,
       query: searchQuery,
       onlyWithChat
     })
+
+    if (btnSelectUpdatedRefs) {
+      const remainingUpdated = lastUpdatedSelectableIds.filter((id) => !selectedRefIds.includes(id))
+      if (lastUpdatedSelectableIds.length === 0) {
+        btnSelectUpdatedRefs.textContent = '✨ 暂无新更新'
+        btnSelectUpdatedRefs.disabled = true
+      } else if (remainingUpdated.length === 0) {
+        btnSelectUpdatedRefs.textContent = `✓ 已全选更新 (${lastUpdatedSelectableIds.length})`
+        btnSelectUpdatedRefs.disabled = true
+      } else {
+        btnSelectUpdatedRefs.textContent = `✨ 一键勾选有更新 (${remainingUpdated.length})`
+        btnSelectUpdatedRefs.disabled = selectedRefIds.length >= MAX_DISPATCH_REF_SESSIONS
+      }
+    }
 
     const toggleTargets = getToggleTargetIds(lastExpandableIds)
     const hasSearch = Boolean(searchQuery.trim())
@@ -5061,13 +5397,18 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     const mySeq = ++previewSeq
     const refSnapshot = [...selectedRefIds]
     const targetBot = getCurrentTargetBot()
+    const instructionSnapshot = getFollowUpInstruction()
     try {
       const p = await apiRequest('/api/dispatch/preview', {
         body: {
           treeId: latestTree.id,
           nodeId: primaryNode.id,
           targetBotName: targetBot,
-          ...(refSnapshot.length > 0 ? { referenceNodeIds: refSnapshot } : {})
+          mode: isFollowUp ? 'followup' : 'initial',
+          ...(refSnapshot.length > 0 ? { referenceNodeIds: refSnapshot } : {}),
+          ...(isFollowUp && instructionSnapshot
+            ? { followUpInstruction: instructionSnapshot }
+            : {})
         }
       })
       if (modalClosed || mySeq !== previewSeq) return
@@ -5081,27 +5422,40 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     }
   }
 
-  const toggleRefSelection = (refNodeId, desiredChecked) => {
+  const schedulePreviewUpdate = (delayMs = 250) => {
+    if (previewDebounceTimer !== null) {
+      window.clearTimeout(previewDebounceTimer)
+    }
+    previewDebounceTimer = window.setTimeout(() => {
+      previewDebounceTimer = null
+      if (!modalClosed) void updatePreview()
+    }, delayMs)
+  }
+
+  const toggleRefSelection = (refNodeId, desiredChecked, opts = {}) => {
     const existingIdx = selectedRefIds.indexOf(refNodeId)
     const shouldCheck = typeof desiredChecked === 'boolean' ? desiredChecked : existingIdx < 0
 
     if (!shouldCheck) {
       if (existingIdx >= 0) {
         selectedRefIds.splice(existingIdx, 1)
-        syncRefHeaderAndChips()
-        syncRefTree()
-        void updatePreview()
+        resetEmptySendGuard()
+        if (!opts.silent) {
+          syncRefHeaderAndChips()
+          syncRefTree()
+          void updatePreview()
+        }
       }
-      return
+      return true
     }
 
-    if (existingIdx >= 0) return
+    if (existingIdx >= 0) return true
 
     const refNode = latestTree.nodes[refNodeId]
     const rawChatId = getDispatchNodeEffectiveChatId(latestTree, refNode)
     if (!refNode || fixedNodeIds.includes(refNodeId) || !isValidDispatchChatId(rawChatId)) {
-      syncRefTree()
-      return
+      if (!opts.silent) syncRefTree()
+      return false
     }
 
     const cleanChatId = normalizeDispatchChatId(rawChatId)
@@ -5111,22 +5465,30 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
       return isValidDispatchChatId(cid) && normalizeDispatchChatId(cid) === cleanChatId
     })
     if (duplicateNodeId) {
-      const dupTitle = latestTree.nodes[duplicateNodeId]?.title || '已选节点'
-      showToast(`该会话已通过「${dupTitle}」附带，无需重复选择`)
-      syncRefTree()
-      return
+      if (!opts.silent) {
+        const dupTitle = latestTree.nodes[duplicateNodeId]?.title || '已选节点'
+        showToast(`该会话已通过「${dupTitle}」附带，无需重复选择`)
+        syncRefTree()
+      }
+      return false
     }
 
     if (selectedRefIds.length >= MAX_DISPATCH_REF_SESSIONS) {
-      showToast(`最多附带 ${MAX_DISPATCH_REF_SESSIONS} 个参考会话`, true)
-      syncRefTree()
-      return
+      if (!opts.silent) {
+        showToast(`最多附带 ${MAX_DISPATCH_REF_SESSIONS} 个参考会话`, true)
+        syncRefTree()
+      }
+      return false
     }
 
     selectedRefIds.push(refNodeId)
-    syncRefHeaderAndChips()
-    syncRefTree()
-    void updatePreview()
+    resetEmptySendGuard()
+    if (!opts.silent) {
+      syncRefHeaderAndChips()
+      syncRefTree()
+      void updatePreview()
+    }
+    return true
   }
 
   refTreeBox.addEventListener('click', (e) => {
@@ -5179,6 +5541,35 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
     syncRefTree()
   })
 
+  if (btnSelectUpdatedRefs) {
+    btnSelectUpdatedRefs.addEventListener('click', () => {
+      let addedCount = 0
+      let hitLimit = false
+      for (const id of lastUpdatedSelectableIds) {
+        if (selectedRefIds.includes(id)) continue
+        if (selectedRefIds.length >= MAX_DISPATCH_REF_SESSIONS) {
+          hitLimit = true
+          break
+        }
+        if (toggleRefSelection(id, true, { silent: true })) {
+          addedCount += 1
+        }
+      }
+      if (addedCount > 0) {
+        syncRefHeaderAndChips()
+        syncRefTree()
+        void updatePreview()
+        showToast(
+          hitLimit
+            ? `已勾选 ${addedCount} 个有更新参考会话（已达上限 ${MAX_DISPATCH_REF_SESSIONS} 个）`
+            : `已一键勾选 ${addedCount} 个有更新的参考会话`
+        )
+      } else if (hitLimit) {
+        showToast(`最多附带 ${MAX_DISPATCH_REF_SESSIONS} 个参考会话`, true)
+      }
+    })
+  }
+
   btnExpandToggle.addEventListener('click', () => {
     const toggleTargets = getToggleTargetIds(lastExpandableIds)
     if (toggleTargets.length === 0) return
@@ -5197,13 +5588,21 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
   btnClearRefs.addEventListener('click', () => {
     if (selectedRefIds.length === 0) return
     selectedRefIds.length = 0
+    resetEmptySendGuard()
     syncRefHeaderAndChips()
     syncRefTree()
     void updatePreview()
   })
 
+  if (followupTextarea) {
+    followupTextarea.addEventListener('input', () => {
+      resetEmptySendGuard()
+      schedulePreviewUpdate(250)
+    })
+  }
+
   botSelect.addEventListener('change', () => {
-    updateBotHint()
+    updateNoticeAndBotGuard()
     syncRefTree()
     void updatePreview()
   })
@@ -5217,11 +5616,32 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
   const btnSend = document.createElement('button')
   btnSend.type = 'button'
   btnSend.className = 'mv-btn mv-btn-primary'
-  btnSend.textContent = '🚀 立即派发'
+  btnSend.textContent = defaultSendLabel
   btnSend.addEventListener('click', async () => {
+    if (botMissingBlocked) {
+      showToast(`原绑定 Bot「${getCurrentTargetBot()}」已不存在或已改名，无法继续派发`, true)
+      return
+    }
+
+    const instruction = getFollowUpInstruction()
+    if (isFollowUp && !instruction && selectedRefIds.length === 0 && !emptySendArmed) {
+      emptySendArmed = true
+      if (emptyGuardHint) {
+        emptyGuardHint.textContent =
+          '💡 未填写本轮追加要求且未勾选新参考会话：如确认仅按最新已锁定定论继续推进，请再次点击下方确认按钮。'
+        emptyGuardHint.hidden = false
+      }
+      btnSend.textContent = '🔁 确认发送（无追加说明）'
+      return
+    }
+
+    btnSend.dataset.sending = '1'
     btnSend.disabled = true
-    btnSend.textContent =
-      fixedNodeIds.length > 1 ? `⏳ 正在顺序派发 ${fixedNodeIds.length} 个子聊窗…` : '派发中…'
+    btnSend.textContent = isFollowUp
+      ? '⏳ 正在发送到原会话…'
+      : fixedNodeIds.length > 1
+        ? `⏳ 正在顺序派发 ${fixedNodeIds.length} 个子聊窗…`
+        : '派发中…'
     try {
       const targetBot = getCurrentTargetBot()
       const attachedRefIds = sanitizeDispatchReferenceNodeIds(
@@ -5230,7 +5650,9 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
         selectedRefIds
       )
       const payload = isSingle
-        ? buildDispatchRequestPayload(latestTree, primaryNode.id, targetBot, attachedRefIds)
+        ? buildDispatchRequestPayload(latestTree, primaryNode.id, targetBot, attachedRefIds, {
+            followUpInstruction: instruction
+          })
         : {
             ok: true,
             body: {
@@ -5242,37 +5664,57 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
           }
       if (!payload.ok) {
         showToast(payload.message, true)
-        btnSend.disabled = false
-        btnSend.textContent = '🚀 立即派发'
+        delete btnSend.dataset.sending
+        btnSend.disabled = botMissingBlocked
+        btnSend.textContent = defaultSendLabel
         return
       }
       const res = await apiRequest('/api/dispatch', { body: payload.body })
       applyServerState(res.state)
-      const okCount = res.results.filter((r) => r.ok).length
+      const okItems = res.results.filter((r) => r.ok)
+      const okCount = okItems.length
       const failItems = res.results.filter((r) => !r.ok)
       closeModal()
       const refSuffix =
         attachedRefIds.length > 0 ? `（附带 ${attachedRefIds.length} 个参考会话）` : ''
       if (failItems.length === 0) {
-        showToast(
-          isSingle
-            ? `🚀 已派发「${primaryNode.title}」给「${targetBot}」${refSuffix}`
-            : `🚀 已派发 ${okCount} 个子聊窗给「${targetBot}」${refSuffix}`
-        )
+        if (isFollowUp && isSingle) {
+          const singleRes = okItems[0]
+          const unlockedCount = Array.isArray(singleRes?.unlockedAncestorIds)
+            ? singleRes.unlockedAncestorIds.length
+            : 0
+          const unlockSuffix =
+            unlockedCount > 0 ? `，已自动解锁 ${unlockedCount} 个上级节点` : ''
+          const roundLabel = singleRes?.dispatchCount || nextDispatchRound
+          showToast(
+            `🔁 已在原会话继续派发「${primaryNode.title}」（第 ${roundLabel} 轮）给「${singleRes?.botName || targetBot}」${refSuffix}${unlockSuffix}`
+          )
+        } else {
+          showToast(
+            isSingle
+              ? `🚀 已派发「${primaryNode.title}」给「${targetBot}」${refSuffix}`
+              : `🚀 已派发 ${okCount} 个子聊窗给「${targetBot}」${refSuffix}`
+          )
+        }
       } else if (isSingle) {
-        showToast(`派发失败：${failItems[0].error || '未知错误'}`, true)
+        showToast(`${isFollowUp ? '继续派发' : '派发'}失败：${failItems[0].error || '未知错误'}`, true)
       } else {
         showToast(`成功 ${okCount} 个，失败 ${failItems.length} 个：${failItems[0].error || ''}`, true)
       }
     } catch (err) {
-      showToast(`派发失败：${err.message}`, true)
-      btnSend.disabled = false
-      btnSend.textContent = '🚀 立即派发'
+      showToast(`${isFollowUp ? '继续派发' : '派发'}失败：${err.message}`, true)
+      delete btnSend.dataset.sending
+      btnSend.disabled = botMissingBlocked
+      btnSend.textContent = defaultSendLabel
     }
   })
 
   openModal(
-    isSingle ? '🚀 派发当前节点给 Bot' : '🚀 派发新建子分叉到独立 Bot 聊窗',
+    isFollowUp
+      ? '🔁 继续派发当前节点（原会话）'
+      : isSingle
+        ? '🚀 派发当前节点给 Bot'
+        : '🚀 派发新建子分叉到独立 Bot 聊窗',
     wrap,
     [btnCancel, btnSend]
   )
@@ -5280,29 +5722,49 @@ async function openFixedNodesDispatchModal(latestTree, targetNodes, defaultBotNa
   activeModalCleanup = () => {
     modalClosed = true
     previewSeq += 1
+    if (previewDebounceTimer !== null) {
+      window.clearTimeout(previewDebounceTimer)
+      previewDebounceTimer = null
+    }
   }
 
   syncRefHeaderAndChips()
   syncRefTree()
-  updateBotHint()
+  updateNoticeAndBotGuard()
   void updatePreview()
 
   const bots = await ensureBotsLoaded()
   if (modalClosed) return
   loadedBots = Array.isArray(bots) ? bots : []
+  botsLoadedFromServer = true
   if (loadedBots.length > 0) {
-    const preferredBot = loadedBots.some((b) => b.name === fallbackBot)
-      ? fallbackBot
-      : latestTree.rootBotName
-    botSelect.innerHTML = ''
-    for (const b of loadedBots) {
+    if (isFollowUp) {
+      const matchedBot =
+        loadedBots.find((b) => b.name === fallbackBot) ||
+        (primaryNode?.botId ? loadedBots.find((b) => b.id === primaryNode.botId) : undefined)
+      botSelect.innerHTML = ''
       const opt = document.createElement('option')
-      opt.value = b.name
-      opt.textContent = b.name === latestTree.rootBotName ? `${b.name}（主线默认）` : b.name
-      if (b.name === preferredBot) opt.selected = true
+      opt.value = matchedBot ? matchedBot.name : fallbackBot
+      opt.textContent = matchedBot
+        ? `${matchedBot.name}（原会话已锁定${matchedBot.paused ? ' · 已暂停' : ''}）`
+        : `${fallbackBot}（已不存在或已改名）`
+      opt.selected = true
       botSelect.appendChild(opt)
+      botSelect.disabled = true
+    } else {
+      const preferredBot = loadedBots.some((b) => b.name === fallbackBot)
+        ? fallbackBot
+        : latestTree.rootBotName
+      botSelect.innerHTML = ''
+      for (const b of loadedBots) {
+        const opt = document.createElement('option')
+        opt.value = b.name
+        opt.textContent = b.name === latestTree.rootBotName ? `${b.name}（主线默认）` : b.name
+        if (b.name === preferredBot) opt.selected = true
+        botSelect.appendChild(opt)
+      }
     }
-    updateBotHint()
+    updateNoticeAndBotGuard()
     syncRefTree()
     void updatePreview()
   }
@@ -5317,7 +5779,9 @@ async function openDispatchModal(tree, targetNodeId) {
     showToast(resolved.message)
     return
   }
-  await openFixedNodesDispatchModal(latestTree, [resolved.node], resolved.defaultBotName)
+  await openFixedNodesDispatchModal(latestTree, [resolved.node], resolved.defaultBotName, {
+    mode: resolved.mode
+  })
 }
 
 async function openCreatedNodesDispatchModal(tree, createdNodeIds) {

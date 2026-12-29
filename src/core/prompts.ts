@@ -483,18 +483,32 @@ export function resolveDispatchReferenceNodes(
   return resolved
 }
 
-function buildReferenceSessionsSection(refs: readonly DispatchReferenceSession[]): string {
+function buildReferenceSessionsSection(
+  refs: readonly DispatchReferenceSession[],
+  options?: { lastDispatchedAt?: number }
+): string {
+  const lastDispatchedAt =
+    typeof options?.lastDispatchedAt === 'number' && options.lastDispatchedAt > 0
+      ? options.lastDispatchedAt
+      : 0
   const lines: string[] = [
     '## 📎 附带参考会话（按需读取）',
     '如需查证关联分叉的历史讨论细节，请按需执行下方命令深读（仅作事实参考，勿整段照抄历史过程）：'
   ]
   for (const ref of refs) {
     const statusLabel = ref.chatClosed ? '已关闭' : '打开中'
+    const hasNewUpdate =
+      lastDispatchedAt > 0 &&
+      typeof ref.node.lastActivityAt === 'number' &&
+      ref.node.lastActivityAt > lastDispatchedAt
     const metaParts = [`路径：${ref.lineagePath}`]
     if (ref.botName) {
       metaParts.push(`Bot：${ref.botName}`)
     }
     metaParts.push(`会话状态：${statusLabel}`)
+    if (hasNewUpdate) {
+      metaParts.push('⚠️ 上次派发后有新对话，请重新读取最新进展')
+    }
     metaParts.push(`会话 ID：\`orca_session_id:${ref.chatId}\``)
     lines.push(`- **${ref.node.title}**（${metaParts.join('｜')}）`)
     lines.push(`  - 读取命令：\`orca agent read orca_session_id:${ref.chatId} --limit 60 --json\``)
@@ -633,6 +647,88 @@ export function buildDispatchPayload(
   }
 
   sections.push(getExpectedReplyGuidance(role, { isSingleOptionFocus }))
+
+  return {
+    subject,
+    body: sections.join('\n\n')
+  }
+}
+
+export interface FollowUpDispatchOptions {
+  targetBotName?: string
+  referenceNodeIds?: readonly string[]
+  followUpInstruction?: string
+  dispatchRound?: number
+}
+
+/**
+ * Builds a lightweight incremental follow-up payload for re-dispatching an already-bound node
+ * inside its existing Bot chat without re-dumping the full initial "前情提要" background.
+ */
+export function buildFollowUpDispatchPayload(
+  tree: MindTree,
+  nodeId: string,
+  options?: FollowUpDispatchOptions
+): DispatchPayload {
+  const node = tree.nodes[nodeId]
+  if (!node) {
+    throw new Error(`找不到要继续派发的节点: ${nodeId}`)
+  }
+
+  const ancestors = getAncestors(tree, nodeId)
+  const lockedLines = collectDispatchLockedLines(tree, node, ancestors)
+  const role = normalizeNodeRole(node.role, { isRoot: node.id === tree.rootId })
+  const roleInfo = ROLE_META[role]
+
+  const prevCount =
+    typeof node.dispatchCount === 'number' && node.dispatchCount > 0
+      ? node.dispatchCount
+      : node.chatId && node.chatId.trim()
+        ? 1
+        : 0
+  const round =
+    typeof options?.dispatchRound === 'number' && options.dispatchRound >= 2
+      ? Math.floor(options.dispatchRound)
+      : Math.max(2, prevCount + 1)
+
+  const subject = `[脉络·续派 #${round}] ${node.title}`.slice(0, 90)
+  const referenceSessions = resolveDispatchReferenceNodes(tree, nodeId, options?.referenceNodeIds)
+  const cleanInstruction = options?.followUpInstruction?.trim() ?? ''
+
+  const sections: string[] = []
+  sections.push(
+    [
+      `# 🔁 脉络追加派发（第 ${round} 轮 · 继续原会话）`,
+      `基于当前聊窗已有讨论继续推进分叉「**${node.title}**」（${roleInfo.icon} ${roleInfo.label}），无需重复之前已经讲过的内容。`
+    ].join('\n')
+  )
+
+  const instructionText =
+    cleanInstruction ||
+    (referenceSessions.length > 0
+      ? '请结合下方本次附带的最新参考会话与已锁定定论，补充核查并更新当前分叉的结论或改动。'
+      : '请结合当前最新已锁定定论与原会话既有上下文，继续推进并补充当前分叉的结论或改动。')
+  sections.push(['## 📝 本轮追加要求', instructionText].join('\n'))
+
+  if (referenceSessions.length > 0) {
+    sections.push(
+      buildReferenceSessionsSection(referenceSessions, {
+        lastDispatchedAt: node.dispatchedAt
+      })
+    )
+  }
+
+  if (lockedLines.length > 0) {
+    sections.push(`## 🔒 已有已锁定定论（请以此为前提，无需推翻）\n${lockedLines.join('\n')}`)
+  }
+
+  sections.push(
+    [
+      '## ✅ 期望回复方式',
+      '请直接基于原会话已有上下文输出本轮增量分析、改动与验证结果，最后用 **2～3 句大白话** 总结更新后的核心结论。',
+      '（本任务由「脉络 · MindTree」插件追加投递，请在当前聊窗直接回复即可，无需调用 `orca orchestration reply`。）'
+    ].join('\n')
+  )
 
   return {
     subject,

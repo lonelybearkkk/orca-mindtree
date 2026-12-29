@@ -7,7 +7,12 @@ import type { BrowserTabInfo, CloseChatResult } from './cli.ts'
 import { computeSubtreeSourceVersion } from './core/distill.ts'
 import { extractParentOptionsHeuristic } from './core/heuristics.ts'
 import { computeMindMapLayout, type LayoutOptions, type TreeLayout } from './core/layout.ts'
-import { buildDispatchPayload, buildMergeItems, formatMergeSummary } from './core/prompts.ts'
+import {
+  buildDispatchPayload,
+  buildFollowUpDispatchPayload,
+  buildMergeItems,
+  formatMergeSummary
+} from './core/prompts.ts'
 import { buildDemoTrees } from './core/sample.ts'
 import {
   acceptPendingConclusion,
@@ -97,7 +102,8 @@ export interface MainViewBackend {
     treeId: string,
     nodeIds: string[],
     targetBotName: string,
-    referenceNodeIds?: string[]
+    referenceNodeIds?: string[],
+    options?: { followUpInstruction?: string }
   ): Promise<{ tree: MindTree; results: DispatchNodeResult[] }>
   refreshChatting(treeId?: string): Promise<{
     tree?: MindTree
@@ -1143,14 +1149,27 @@ export async function startMainViewServer(
         const referenceNodeIds = Array.isArray(body.referenceNodeIds)
           ? body.referenceNodeIds.filter((id): id is string => typeof id === 'string')
           : undefined
+        const followUpInstruction =
+          typeof body.followUpInstruction === 'string' ? body.followUpInstruction : undefined
+        const explicitMode =
+          body.mode === 'followup' || body.mode === 'initial' ? body.mode : undefined
         const current = await backend.loadState()
         const tree = current.trees.find((t) => t.id === treeId)
         if (!tree) {
           sendJson(res, 404, { ok: false, error: '找不到对应的决策树' })
           return
         }
-        const payload = buildDispatchPayload(tree, nodeId, targetBotName, referenceNodeIds)
-        sendJson(res, 200, { ok: true, ...payload })
+        const isFollowUp =
+          explicitMode === 'followup' ||
+          (explicitMode !== 'initial' && followUpInstruction !== undefined)
+        const payload = isFollowUp
+          ? buildFollowUpDispatchPayload(tree, nodeId, {
+              targetBotName,
+              referenceNodeIds,
+              followUpInstruction
+            })
+          : buildDispatchPayload(tree, nodeId, targetBotName, referenceNodeIds)
+        sendJson(res, 200, { ok: true, mode: isFollowUp ? 'followup' : 'initial', ...payload })
         return
       }
 
@@ -1164,7 +1183,14 @@ export async function startMainViewServer(
         const referenceNodeIds = Array.isArray(body.referenceNodeIds)
           ? body.referenceNodeIds.filter((id): id is string => typeof id === 'string')
           : undefined
-        const result = await backend.dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds)
+        const followUpInstruction =
+          typeof body.followUpInstruction === 'string' ? body.followUpInstruction : undefined
+        const result =
+          followUpInstruction !== undefined
+            ? await backend.dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds, {
+                followUpInstruction
+              })
+            : await backend.dispatchNodes(treeId, nodeIds, targetBotName, referenceNodeIds)
         const state = await backend.loadState()
         sendJson(res, 200, { ok: true, ...result, state: attachLayouts(state) })
         return

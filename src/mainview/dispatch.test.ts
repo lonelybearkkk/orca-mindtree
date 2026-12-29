@@ -162,7 +162,7 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
     }
   })
 
-  test('resolveDispatchTarget 对根节点、已派发节点、已定案/已否决节点与空目标给出明确边界拦截，绝不回退到候选列表', () => {
+  test('resolveDispatchTarget 对根节点、未派发终态节点与空目标给出边界拦截，对已派发节点放行进入原会话续发模式（含终态/忙碌）', () => {
     const { tree, dispatchedId, decidedId, rejectedId } = buildTestTree()
 
     const rootRes = resolveDispatchTarget(tree, tree.rootId)
@@ -173,12 +173,26 @@ describe('当前节点派发：彻底移除目标分叉 / 独立子聊窗选择�
     }
 
     const dispRes = resolveDispatchTarget(tree, dispatchedId)
-    assert.equal(dispRes.ok, false)
-    if (!dispRes.ok) {
-      assert.equal(dispRes.reason, 'already-dispatched')
-      assert.match(dispRes.message, /已派发并绑定聊窗/)
+    assert.equal(dispRes.ok, true)
+    if (dispRes.ok) {
+      assert.equal(dispRes.mode, 'followup')
+      assert.equal(dispRes.node.id, dispatchedId)
+      assert.equal(dispRes.isBusy, true)
+      assert.equal(dispRes.dispatchRound, 2)
     }
 
+    // Dispatched + terminal (`decided`) node is allowed into follow-up mode with `isTerminal: true`
+    tree.nodes[decidedId].chatId = '33333333-3333-4333-8333-333333333333'
+    tree.nodes[decidedId].botName = '架构助手'
+    const decidedBoundRes = resolveDispatchTarget(tree, decidedId)
+    assert.equal(decidedBoundRes.ok, true)
+    if (decidedBoundRes.ok) {
+      assert.equal(decidedBoundRes.mode, 'followup')
+      assert.equal(decidedBoundRes.isTerminal, true)
+    }
+
+    // Unbound terminal nodes remain blocked
+    delete tree.nodes[decidedId].chatId
     const decRes = resolveDispatchTarget(tree, decidedId)
     assert.equal(decRes.ok, false)
     if (!decRes.ok) {
@@ -592,6 +606,225 @@ describe('U2 宽屏双栏派发：参考会话层级树过滤、搜索自动展�
     assert.equal(isNonCliReferenceBotAgent(''), false)
     assert.equal(isNonCliReferenceBotAgent(undefined), false)
     assert.equal(isNonCliReferenceBotAgent('custom-web-bot'), true)
+  })
+
+  test('续派双栏弹窗：目标 Bot 只读锁定、追加要求框、默认全不预选、🆕 有更新 / 上次已选 徽标与一键勾选，且 HTTP 预览/派发透传 followUpInstruction', async () => {
+    let tree = createTree({
+      title: '缓存升级主线',
+      rootBotName: '技术主管',
+      rootChatId: '00000000-0000-4000-8000-000000000000',
+      now: 1_000
+    })
+    tree.nodes[tree.rootId].lastActivityAt = 1_500
+
+    const prevUpdated = addChildNode(tree, tree.rootId, {
+      id: 'n_prev_upd',
+      role: 'explore',
+      title: '压测数据更新',
+      now: 1_100
+    })
+    tree = prevUpdated.tree
+    tree.nodes['n_prev_upd'].chatId = '11111111-1111-4111-8111-111111111111'
+    tree.nodes['n_prev_upd'].botName = '技术主管'
+    tree.nodes['n_prev_upd'].lastActivityAt = 6_000
+
+    const newlyUpdated = addChildNode(tree, tree.rootId, {
+      id: 'n_new_upd',
+      role: 'decision',
+      title: '新淘汰策略讨论',
+      now: 1_200
+    })
+    tree = newlyUpdated.tree
+    tree.nodes['n_new_upd'].chatId = '22222222-2222-4222-8222-222222222222'
+    tree.nodes['n_new_upd'].botName = '架构师Bot'
+    tree.nodes['n_new_upd'].lastActivityAt = 7_000
+
+    const prevUnchanged = addChildNode(tree, tree.rootId, {
+      id: 'n_prev_same',
+      role: 'explore',
+      title: '未变历史基线',
+      now: 1_250
+    })
+    tree = prevUnchanged.tree
+    tree.nodes['n_prev_same'].chatId = '33333333-3333-4333-8333-333333333333'
+    tree.nodes['n_prev_same'].botName = '技术主管'
+    tree.nodes['n_prev_same'].lastActivityAt = 2_000
+
+    const targetAdded = addChildNode(tree, tree.rootId, {
+      id: 'n_target',
+      role: 'implement',
+      title: '落地缓存写入',
+      now: 1_300
+    })
+    tree = markNodeDispatched(targetAdded.tree, 'n_target', {
+      botName: '技术主管',
+      chatId: '44444444-4444-4444-8444-444444444444',
+      chatTitle: '落地缓存写入',
+      dispatchedAt: 4_000,
+      dispatchRefNodeIds: ['n_prev_upd', 'n_prev_same']
+    })
+    tree.nodes['n_target'].chatClosed = true
+
+    const doc = createFakeDocument()
+    const elements = createDispatchModalElements(doc, tree, [tree.nodes['n_target']], '技术主管', {
+      mode: 'followup'
+    })
+
+    assert.equal(elements.isFollowUp, true)
+    assert.equal(elements.nextDispatchRound, 2)
+    assert.equal(elements.botSelect.disabled, true, '续发模式目标 Bot 必须只读锁定')
+    assert.ok(elements.followupTextarea, '续发模式必须渲染本轮追加要求输入框')
+    assert.ok(elements.btnSelectUpdatedRefs, '续发模式必须渲染一键勾选有更新按钮')
+    assert.equal(elements.btnSelectUpdatedRefs?.disabled, false)
+    assert.match(elements.btnSelectUpdatedRefs?.textContent ?? '', /2/)
+
+    const fullText = serializeTreeText(elements.wrap as FakeElement)
+    assert.ok(fullText.includes('第 2 轮 · 复用原会话'))
+    assert.ok(fullText.includes('原聊窗：已关闭（发送时自动恢复原历史并续发）'))
+    assert.ok(fullText.includes('🆕 上次已选·有更新'))
+    assert.ok(fullText.includes('🆕 有更新'))
+    assert.ok(fullText.includes('上次已选'))
+
+    // Default unchecked even for previously selected or updated sessions
+    const refCheckboxes = collectElements(elements.refTreeBox as FakeElement).filter(
+      (el) => el.className === 'mv-ref-tree-checkbox'
+    )
+    for (const chk of refCheckboxes) {
+      assert.equal(Boolean(chk.checked), false, '续派弹窗打开时必须默认全不预选')
+    }
+    const selfChk = refCheckboxes.find((el) => el.dataset.refNodeId === 'n_target')
+    assert.ok(selfChk && selfChk.disabled === true, '当前节点自身在参考树中必须禁选')
+
+    // buildDispatchRequestPayload locks bot to original bound bot and attaches followUpInstruction
+    const req = buildDispatchRequestPayload(
+      tree,
+      'n_target',
+      '试图切换的其他Bot',
+      ['n_prev_upd', 'n_new_upd', 'n_target'],
+      { followUpInstruction: '结合新压测数据核对 TTL' }
+    )
+    assert.equal(req.ok, true)
+    if (!req.ok) return
+    assert.equal(req.mode, 'followup')
+    assert.deepEqual(req.body, {
+      treeId: tree.id,
+      nodeIds: ['n_target'],
+      targetBotName: '技术主管',
+      referenceNodeIds: ['n_prev_upd', 'n_new_upd'],
+      followUpInstruction: '结合新压测数据核对 TTL'
+    })
+
+    // End-to-end HTTP check for /api/dispatch/preview (followup) and /api/dispatch (with followUpInstruction)
+    let state: FullStatePayload = {
+      trees: [tree],
+      prefs: { viewMode: 'mindmap', closeChildChatOnDecide: true, activeTreeId: tree.id },
+      settings: { closeChildChatOnDecide: true, enableLocalAiAssist: true }
+    }
+    const calls: Array<{
+      nodeIds: string[]
+      targetBotName: string
+      referenceNodeIds?: string[]
+      followUpInstruction?: string
+    }> = []
+
+    const backend: MainViewBackend = {
+      async loadState() {
+        return JSON.parse(JSON.stringify(state)) as FullStatePayload
+      },
+      async saveState(trees, prefs) {
+        state = { ...state, trees, prefs }
+        return JSON.parse(JSON.stringify(state)) as FullStatePayload
+      },
+      async listBots() {
+        return [{ id: 'b1', name: '技术主管', agent: 'claude' }]
+      },
+      async listChats() {
+        return []
+      },
+      async openChat() {},
+      async closeChat() {
+        return { closed: true }
+      },
+      async splitBranches() {
+        return { candidates: [], source: 'heuristic', contextPreview: '' }
+      },
+      async dispatchNodes(_treeId, nodeIds, targetBotName, referenceNodeIds, options) {
+        calls.push({
+          nodeIds,
+          targetBotName,
+          referenceNodeIds,
+          followUpInstruction: options?.followUpInstruction
+        })
+        return {
+          tree,
+          results: nodeIds.map((id) => ({
+            nodeId: id,
+            ok: true,
+            botName: targetBotName,
+            chatId: '44444444-4444-4444-8444-444444444444',
+            isFollowUp: true,
+            dispatchCount: 2
+          }))
+        }
+      },
+      async refreshChatting() {
+        return { tree, trees: state.trees, changedNodeIds: [] }
+      },
+      async distillConclusion() {
+        return { conclusion: '', source: 'heuristic', lastSaid: '' }
+      },
+      async mergeToMain() {
+        return { tree, botName: tree.rootBotName }
+      }
+    }
+
+    const server = await startMainViewServer(backend)
+    try {
+      const previewRes = await fetch(`${server.baseUrl}/api/dispatch/preview`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${server.token}`,
+          Origin: server.baseUrl
+        },
+        body: JSON.stringify({
+          treeId: tree.id,
+          nodeId: 'n_target',
+          targetBotName: '技术主管',
+          mode: 'followup',
+          referenceNodeIds: ['n_prev_upd'],
+          followUpInstruction: '结合新压测数据核对 TTL'
+        })
+      })
+      assert.equal(previewRes.status, 200)
+      const previewJson = (await previewRes.json()) as {
+        ok: boolean
+        mode: string
+        subject: string
+        body: string
+      }
+      assert.equal(previewJson.mode, 'followup')
+      assert.match(previewJson.subject, /^\[脉络·续派 #2\]/)
+      assert.ok(previewJson.body.includes('结合新压测数据核对 TTL'))
+      assert.ok(previewJson.body.includes('⚠️ 上次派发后有新对话，请重新读取最新进展'))
+      assert.ok(!previewJson.body.includes('# 前情提要'))
+
+      const dispatchRes = await fetch(`${server.baseUrl}/api/dispatch`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${server.token}`,
+          Origin: server.baseUrl
+        },
+        body: JSON.stringify(req.body)
+      })
+      assert.equal(dispatchRes.status, 200)
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].followUpInstruction, '结合新压测数据核对 TTL')
+      assert.deepEqual(calls[0].referenceNodeIds, ['n_prev_upd', 'n_new_upd'])
+    } finally {
+      await server.close()
+    }
   })
 })
 

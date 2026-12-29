@@ -12,7 +12,7 @@ export const DEFAULT_HISTORY_MESSAGE_MAX_CHARS = 1800
 export const OPTION_EXTRACT_MESSAGE_MAX_CHARS = 8000
 
 const MINDTREE_DISPATCH_RE =
-  /From:\s*PLUGIN:MINDTREE|plugin:mindtree|#\s*前情提要（来自「脉络|##\s*🔒\s*已有已锁定定论|##\s*📎\s*附带参考会话/i
+  /From:\s*PLUGIN:MINDTREE|plugin:mindtree|#\s*前情提要（来自「脉络|#\s*🔁\s*脉络追加派发|##\s*🔒\s*已有已锁定定论|##\s*📎\s*附带参考会话/i
 
 const INTERNAL_WORKER_MAIL_RE =
   /^────\s*From:\s*(?:(?:structworker_|worker_|subagent_|agent_)[^\n]*|[^\n]*\((?:worker_done|escalation|status|heartbeat|cron)\))[^\n]*────/i
@@ -268,6 +268,9 @@ export function sanitizeChatHistoryMessage(
       text = stripMarkdownHeadingSection(text, /^##\s*📎\s*附带参考会话/)
       text = stripMarkdownHeadingSection(text, /^##\s*✅\s*期望回复方式/)
       text = text.replace(/^#\s*前情提要（来自「脉络[^\n]*\n?/gm, '')
+      text = text.replace(/^#\s*🔁\s*脉络追加派发[^\n]*\n?/gm, '')
+      text = text.replace(/^基于当前聊窗已有讨论继续推进分叉[^\n]*\n?/gm, '')
+      text = text.replace(/^##\s*📝\s*本轮追加要求\s*\n?/gm, '')
     }
   } else {
     text = cleanAssistantMessageForDistill(text)
